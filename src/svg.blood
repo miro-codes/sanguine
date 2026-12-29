@@ -1,0 +1,513 @@
+namespace sanguine
+
+// Sketches from SVG, the usual way to write a drawing down as text. Agents and drawing programs both
+// know it. Only what a line drawing needs is here: shapes, how wide their lines are, and whether
+// something is a line, paper or nothing. Whatever is missing says so, because a drawing that comes
+// out half right is worse than none.
+
+/// How wide a line is if nobody says so, in pixels. The model has learned from lines like this.
+const PEN: f64 = 8.0
+
+/// What a shape does to the paper it touches.
+@derive(std.Eq, Copy)
+priv enum Paint { Nothing, Line, Paper }
+
+/// The look of a shape. What it does not say, it takes from the group around it.
+@derive(Copy)
+priv struct Style { stroke: Option<Paint>, fill: Option<Paint>, width: Option<f64> }
+
+/// From the numbers in the text to pixels.
+@derive(Copy)
+priv struct Frame { left: f64, top: f64, across: f64, down: f64 }
+
+/// Reads numbers out of a text such as `10-5.5,3e2`, where only what is needed separates them.
+priv struct Numbers { text: str, at: u64 }
+
+priv fn Numbers.skip(mut n: Numbers) {
+    while n.at < n.text.len() && (n.text.byte(n.at) == ',' || std.text.is_ascii_space(n.text.byte(n.at))) { n.at += 1 }
+}
+
+priv fn Numbers.digit(n: Numbers) -> Option<f64> {
+    if n.at < n.text.len() && std.text.is_ascii_digit(n.text.byte(n.at)) { .Some((n.text.byte(n.at) - '0').to_f64()) } else { .None }
+}
+
+priv fn Numbers.is_at(n: Numbers, a: u8, b: u8) -> bool { n.at < n.text.len() && (n.text.byte(n.at) == a || n.text.byte(n.at) == b) }
+
+/// The next number, or `None` if something else comes next.
+priv fn Numbers.next(mut n: Numbers) -> Option<f64> {
+    n.skip()
+    let start = n.at
+    let minus = n.is_at('-', '-')
+    if n.is_at('-', '+') { n.at += 1 }
+    let value: f64 = 0.0
+    let digits: u64 = 0
+    while n.digit() is .Some(d) {
+        value = value * 10.0 + d
+        digits += 1
+        n.at += 1
+    }
+    if n.is_at('.', '.') {
+        n.at += 1
+        let step: f64 = 1.0
+        while n.digit() is .Some(d) {
+            step *= 10.0
+            value += d / step
+            digits += 1
+            n.at += 1
+        }
+    }
+    if digits == 0 {
+        n.at = start
+        return .None
+    }
+    if n.is_at('e', 'E') {
+        let back = n.at
+        n.at += 1
+        let small = n.is_at('-', '-')
+        if n.is_at('-', '+') { n.at += 1 }
+        if n.digit() is .None { n.at = back } else {
+            let power: u64 = 0
+            while n.digit() is .Some(d) {
+                power = std.num.min(power * 10 + d.to_u64(), 400)
+                n.at += 1
+            }
+            for _ in 0..power { value = if small { value / 10.0 } else { value * 10.0 } }
+        }
+    }
+    .Some(if minus { 0.0 - value } else { value })
+}
+
+/// A number that has to be there. Far outside of the paper nothing makes sense any more.
+priv fn Numbers.need(mut n: Numbers, what: str) -> f64 fails { Problem } {
+    let .Some(v) = n.next() else { fail Problem { what: "the sketch has no number where <$what> needs one: ${n.text}" } }
+    if !(v.abs() <= 1000000.0) { fail Problem { what: "the sketch has a number that is too large in <$what>" } }
+    v
+}
+
+/// One of the two flags of an arc, which need nothing between them.
+priv fn Numbers.flag(mut n: Numbers) -> bool fails { Problem } {
+    n.skip()
+    if !n.is_at('0', '1') { fail Problem { what: "the sketch has an arc without its two flags: ${n.text}" } }
+    n.at += 1
+    n.text.byte(n.at - 1) == '1'
+}
+
+/// The value of an attribute, from the text between `<` and `>`.
+priv fn attribute(tag: str, name: str) -> Option<str> {
+    let at: u64 = 0
+    let bytes: [u8] = tag
+    while at < tag.len() {
+        let equals = std.bytes.find_byte(bytes, at, tag.len(), '=')
+        if equals >= tag.len() { break }
+        let from = equals
+        while from > at && std.text.is_ascii_space(tag.byte(from - 1)) { from -= 1 }
+        let start = from
+        while start > at && !std.text.is_ascii_space(tag.byte(start - 1)) { start -= 1 }
+        let open = equals + 1
+        while open < tag.len() && std.text.is_ascii_space(tag.byte(open)) { open += 1 }
+        if open >= tag.len() { break }
+        let quote = tag.byte(open)
+        if quote != '"' && quote != '\'' { break }
+        let close = std.bytes.find_byte(bytes, open + 1, tag.len(), quote)
+        if tag[start..from] == name { return .Some(tag[open + 1..close].clone()) }
+        at = close + 1
+    }
+    // The same can stand in `style`, as in `style="stroke-width:3"`.
+    if name == "style" { return .None }
+    for part in attribute(tag, "style")?.split(";") {
+        let colon = part.find(":") ?? part.len()
+        if colon < part.len() && part[0..colon].trim() == name { return .Some(part[colon + 1..].trim().clone()) }
+    }
+    .None
+}
+
+priv fn paint_of(color: str) -> Paint {
+    match color.trim().lower() {
+        "none" | "transparent" => .Nothing,
+        "white" | "#fff" | "#ffffff" | "rgb(255,255,255)" | "rgb(255, 255, 255)" => .Paper,
+        _ => .Line,
+    }
+}
+
+priv fn style_of(tag: str, around: Style) -> Style fails { Problem } {
+    let out = around
+    if attribute(tag, "stroke") is .Some(color) { out.stroke = .Some(paint_of(color)) }
+    if attribute(tag, "fill") is .Some(color) { out.fill = .Some(paint_of(color)) }
+    if attribute(tag, "stroke-width") is .Some(text) {
+        let n = Numbers { text: text.clone(), at: 0 }
+        out.width = .Some(n.need("stroke-width")?)
+    }
+    out
+}
+
+/// The points of a drawing, one list for every time the pen goes down.
+priv struct Pen { lines: Vec<Vec<(f64, f64)>>, x: f64, y: f64 }
+
+priv fn Pen.move_to(mut p: Pen, x: f64, y: f64) {
+    p.lines.push([(x, y)])
+    p.x = x
+    p.y = y
+}
+
+priv fn Pen.line_to(mut p: Pen, x: f64, y: f64) {
+    if p.lines.is_empty() { p.lines.push([(p.x, p.y)]) }
+    p.lines[p.lines.len() - 1].push((x, y))
+    p.x = x
+    p.y = y
+}
+
+/// A curve that is pulled towards two points on its way.
+priv fn Pen.curve_to(mut p: Pen, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) {
+    let (x0, y0) = (p.x, p.y)
+    for i in 1..25 {
+        let t = i.to_f64() / 24.0
+        let s = 1.0 - t
+        let (a, b, c, d) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t)
+        p.line_to(a * x0 + b * x1 + c * x2 + d * x, a * y0 + b * y1 + c * y2 + d * y)
+    }
+    p.x = x
+    p.y = y
+}
+
+priv fn Pen.close(mut p: Pen) {
+    if p.lines.is_empty() { return }
+    let (x, y) = p.lines[p.lines.len() - 1][0]
+    p.line_to(x, y)
+}
+
+priv fn Pen.ellipse(mut p: Pen, x: f64, y: f64, rx: f64, ry: f64) {
+    p.move_to(x + rx, y)
+    for i in 1..65 {
+        let (sin, cos) = std.f64.sin_cos(i.to_f64() * 6.283185307179586 / 64.0)
+        p.line_to(x + rx * cos, y + ry * sin)
+    }
+}
+
+/// A part of an ellipse, as the SVG standard works it out from where it ends (appendix B.2.4).
+priv fn Pen.arc_to(mut p: Pen, wide: f64, tall: f64, tilt: f64, large: bool, sweep: bool, x: f64, y: f64) {
+    let (x0, y0) = (p.x, p.y)
+    let (rx, ry) = (wide.abs(), tall.abs())
+    if rx == 0.0 || ry == 0.0 || (x0 == x && y0 == y) {
+        p.line_to(x, y)
+        return
+    }
+    let (sin, cos) = std.f64.sin_cos(tilt * 3.141592653589793 / 180.0)
+    let (dx, dy) = ((x0 - x) / 2.0, (y0 - y) / 2.0)
+    let (u, v) = (cos * dx + sin * dy, cos * dy - sin * dx)
+    let far = u * u / (rx * rx) + v * v / (ry * ry)
+    if far > 1.0 {
+        rx *= far.sqrt()
+        ry *= far.sqrt()
+    }
+    let rest = rx * rx * v * v + ry * ry * u * u
+    let k = std.f64.max((rx * rx * ry * ry - rest) / rest, 0.0).sqrt()
+    if large == sweep { k = 0.0 - k }
+    let (cu, cv) = (k * rx * v / ry, 0.0 - k * ry * u / rx)
+    let (cx, cy) = (cos * cu - sin * cv + (x0 + x) / 2.0, sin * cu + cos * cv + (y0 + y) / 2.0)
+    let from = std.f64.atan2((v - cv) / ry, (u - cu) / rx)
+    let turn = std.f64.atan2((0.0 - v - cv) / ry, (0.0 - u - cu) / rx) - from
+    if sweep && turn < 0.0 { turn += 6.283185307179586 }
+    if !sweep && turn > 0.0 { turn -= 6.283185307179586 }
+    for i in 1..48 {
+        let (s, c) = std.f64.sin_cos(from + turn * i.to_f64() / 48.0)
+        p.line_to(cx + cos * rx * c - sin * ry * s, cy + sin * rx * c + cos * ry * s)
+    }
+    p.line_to(x, y)
+}
+
+/// Follows the letters and numbers in the `d` of a path.
+priv fn Pen.path(mut p: Pen, text: str) fails { Problem } {
+    let n = Numbers { text: text.clone(), at: 0 }
+    let step: u8 = 0
+    // The last pull of the curve before, for the short forms that mirror it.
+    let (pull_x, pull_y): (f64, f64) = (0.0, 0.0)
+    let before: u8 = 0
+    loop {
+        n.skip()
+        if n.at >= text.len() { return }
+        let c = text.byte(n.at)
+        if std.text.is_ascii_alpha(c) {
+            step = c
+            n.at += 1
+        } else if step == 'M' { step = 'L' } else if step == 'm' { step = 'l' }
+        let (ox, oy) = if step >= 'a' { (p.x, p.y) } else { (0.0f64, 0.0f64) }
+        let kind = if step >= 'a' { step - 32 } else { step }
+        match kind {
+            'M' => {
+                let x = ox + n.need("path")?
+                p.move_to(x, oy + n.need("path")?)
+            },
+            'L' => {
+                let x = ox + n.need("path")?
+                p.line_to(x, oy + n.need("path")?)
+            },
+            'H' => p.line_to(ox + n.need("path")?, p.y),
+            'V' => p.line_to(p.x, oy + n.need("path")?),
+            'Z' => {
+                p.close()
+                // After this, only a letter can follow.
+                step = 0
+            },
+            'C' | 'S' | 'Q' | 'T' => {
+                let smooth = if kind == 'S' { before == 'C' || before == 'S' } else { before == 'Q' || before == 'T' }
+                let (x1, y1) = if smooth { (2.0 * p.x - pull_x, 2.0 * p.y - pull_y) } else { (p.x, p.y) }
+                if kind == 'C' || kind == 'Q' {
+                    x1 = ox + n.need("path")?
+                    y1 = oy + n.need("path")?
+                }
+                let (x2, y2) = (x1, y1)
+                if kind == 'C' || kind == 'S' {
+                    x2 = ox + n.need("path")?
+                    y2 = oy + n.need("path")?
+                }
+                let x = ox + n.need("path")?
+                let y = oy + n.need("path")?
+                pull_x = x2
+                pull_y = y2
+                if kind == 'C' || kind == 'S' { p.curve_to(x1, y1, x2, y2, x, y) } else {
+                    let (x0, y0) = (p.x, p.y)
+                    p.curve_to(x0 + (x1 - x0) * 2.0 / 3.0, y0 + (y1 - y0) * 2.0 / 3.0, x + (x1 - x) * 2.0 / 3.0, y + (y1 - y) * 2.0 / 3.0, x, y)
+                }
+            },
+            'A' => {
+                let rx = n.need("path")?
+                let ry = n.need("path")?
+                let tilt = n.need("path")?
+                let large = n.flag()?
+                let sweep = n.flag()?
+                let x = ox + n.need("path")?
+                p.arc_to(rx, ry, tilt, large, sweep, x, oy + n.need("path")?)
+            },
+            _ => { fail Problem { what: "the sketch has a path that makes no sense at character ${n.at}: $text" } },
+        }
+        before = kind
+    }
+}
+
+/// Fills the area inside the points, corners and holes as SVG counts them.
+priv fn Sketch.area(mut s: Sketch, lines: Vec<Vec<(f64, f64)>>, ink: u8) {
+    for y in 0..s.height {
+        let middle = y.to_f64() + 0.5
+        let cuts = Vec.new<(f64, i64)>()
+        for line in lines { for i in 0..line.len() {
+            let ((x0, y0), (x1, y1)) = (line[i], line[(i + 1) % line.len()])
+            if (y0 <= middle) == (y1 <= middle) { continue }
+            cuts.push((x0 + (middle - y0) / (y1 - y0) * (x1 - x0), if y0 <= middle { 1 } else { -1 }))
+        } }
+        // Few cuts per row: putting each in its place is quick.
+        for i in 1..std.num.max(cuts.len(), 1) {
+            let k = i
+            while k > 0 && cuts[k].0 < cuts[k - 1].0 {
+                let other = cuts[k - 1]
+                cuts[k - 1] = cuts[k]
+                cuts[k] = other
+                k -= 1
+            }
+        }
+        let depth: i64 = 0
+        for i in 0..cuts.len() {
+            if depth != 0 {
+                let from = pixel(cuts[i - 1].0 + 0.5, s.width)
+                for x in from..std.num.max(from, pixel(cuts[i].0 + 0.5, s.width)) { s.ink[y * s.width + x] = ink }
+            }
+            depth += cuts[i].1
+        }
+    }
+}
+
+/// A place on the paper as a whole number from 0 to `most`.
+priv fn pixel(x: f64, most: u64) -> u64 { std.f64.clamp(x, 0.0, most.to_f64()).to_u64() }
+
+/// Draws one straight piece of a line with round ends, `width` pixels wide.
+pub fn Sketch.stroke(mut s: Sketch, from: (f64, f64), to: (f64, f64), width: f64, ink: u8 = 255) {
+    let half = width / 2.0
+    let ((x0, y0), (x1, y1)) = (from, to)
+    let (dx, dy) = (x1 - x0, y1 - y0)
+    let long = dx * dx + dy * dy
+    let edge = half + 1.0
+    for y in pixel(std.f64.min(y0, y1) - edge, s.height)..pixel(std.f64.max(y0, y1) + edge + 1.0, s.height) {
+        for x in pixel(std.f64.min(x0, x1) - edge, s.width)..pixel(std.f64.max(x0, x1) + edge + 1.0, s.width) {
+            let (px, py) = (x.to_f64() + 0.5 - x0, y.to_f64() + 0.5 - y0)
+            let along = if long > 0.0 { std.f64.clamp((px * dx + py * dy) / long, 0.0, 1.0) } else { 0.0 }
+            let (ex, ey) = (px - along * dx, py - along * dy)
+            // How much of the pixel the line covers. Soft edges, no steps.
+            let cover = std.f64.clamp(half + 0.5 - (ex * ex + ey * ey).sqrt(), 0.0, 1.0)
+            let i = y * s.width + x
+            let new = (cover * 255.0 + 0.5).to_u8()
+            if ink != 0 { s.ink[i] = std.num.max(s.ink[i], new) } else { s.ink[i] = std.num.min(s.ink[i], 255 - new) }
+        }
+    }
+}
+
+/// Draws the shapes of an SVG text on top of what is there: `path`, `line`, `polyline`, `polygon`, `rect`,
+/// `circle`, `ellipse`, and `g` around them.
+///
+/// Every color is a line, white is paper: a white line erases, and a shape with `fill="white"` hides
+/// what is behind it. Without a `viewBox`, the numbers are pixels of the sketch. Lines are 8 pixels wide
+/// unless `stroke-width` says otherwise.
+pub fn Sketch.svg(mut s: Sketch, text: str) fails { Problem } {
+    let bytes: [u8] = text
+    let frame = Frame { left: 0.0, top: 0.0, across: 1.0, down: 1.0 }
+    let styles: Vec<Style> = [Style { stroke: .None, fill: .None, width: .None }]
+    let shapes: u64 = 0
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte(bytes, at, text.len(), '<')
+        if at >= text.len() { break }
+        if text[at..].starts_with("<!--") {
+            at += (text[at..].find("-->") ?? text.len() - at)
+            continue
+        }
+        let end = std.bytes.find_byte(bytes, at, text.len(), '>')
+        if end >= text.len() { fail Problem { what: "the sketch ends in the middle of a tag" } }
+        let tag = text[at + 1..end]
+        at = end + 1
+        if tag.starts_with("?") || tag.starts_with("!") { continue }
+        if tag.starts_with("/") {
+            if (tag == "/g" || tag == "/svg") && styles.len() > 1 { let _ = styles.pop() catch { NotFound { .. } => styles[0] } }
+            continue
+        }
+        let stop: u64 = 0
+        while stop < tag.len() && !std.text.is_ascii_space(tag.byte(stop)) && tag.byte(stop) != '/' { stop += 1 }
+        let name = tag[0..stop]
+        if name.contains(":") || name == "title" || name == "desc" || name == "metadata" || name == "defs" { continue }
+        if attribute(tag, "transform") is .Some(_) { fail Problem { what: "the sketch moves shapes with \"transform\", please write the final numbers instead" } }
+        let mine = style_of(tag, styles[styles.len() - 1])?
+        if name == "svg" || name == "g" {
+            if !tag.ends_with("/") { styles.push(mine) }
+            if name == "svg" { frame = window(tag, s)? }
+            continue
+        }
+        let pen = Pen { lines: Vec.new<Vec<(f64, f64)>>(), x: 0.0, y: 0.0 }
+        pen.shape(name, tag)?
+        shapes += 1
+        let lines = Vec.new<Vec<(f64, f64)>>()
+        for line in pen.lines {
+            let moved = Vec.new<(f64, f64)>()
+            for (x, y) in line { moved.push(((x - frame.left) * frame.across, (y - frame.top) * frame.down)) }
+            lines.push(move moved)
+        }
+        let fill = mine.fill ?? Paint.Nothing
+        if fill != .Nothing { s.area(lines, if fill == .Line { 255 } else { 0 }) }
+        let stroke = mine.stroke ?? (if fill == .Nothing { Paint.Line } else { Paint.Nothing })
+        if stroke == .Nothing { continue }
+        let width = if mine.width is .Some(w) { w * (frame.across + frame.down) / 2.0 } else { PEN }
+        for line in lines { for i in 0..line.len() {
+            if i > 0 || line.len() == 1 { s.stroke(line[if i > 0 { i - 1 } else { 0 }], line[i], width, if stroke == .Line { 255 } else { 0 }) }
+        } }
+    }
+    if shapes == 0 { fail Problem { what: "the sketch has no shapes in it. It wants SVG, such as <circle cx=\"256\" cy=\"200\" r=\"80\"/>" } }
+}
+
+/// What part of the plane an `<svg>` shows, stretched to the size of the sketch.
+priv fn window(tag: str, s: Sketch) -> Frame fails { Problem } {
+    let (left, top, width, height): (f64, f64, f64, f64) = (0.0, 0.0, s.width.to_f64(), s.height.to_f64())
+    if attribute(tag, "viewBox") is .Some(text) {
+        let n = Numbers { text: text.clone(), at: 0 }
+        left = n.need("svg")?
+        top = n.need("svg")?
+        width = n.need("svg")?
+        height = n.need("svg")?
+    } else if attribute(tag, "width") is .Some(wide) { if attribute(tag, "height") is .Some(tall) {
+        // A percentage means all of it, which is what we have already.
+        if !wide.contains("%") && !tall.contains("%") {
+            let (w, h) = (Numbers { text: wide, at: 0 }, Numbers { text: tall, at: 0 })
+            width = w.need("svg")?
+            height = h.need("svg")?
+        }
+    } }
+    if width <= 0.0 || height <= 0.0 { fail Problem { what: "the sketch has no size" } }
+    Frame { left, top, across: s.width.to_f64() / width, down: s.height.to_f64() / height }
+}
+
+/// A number from an attribute. Left out, it is 0, as in SVG.
+priv fn side(tag: str, name: str) -> f64 fails { Problem } {
+    let .Some(text) = attribute(tag, name) else { return 0.0 }
+    if text.ends_with("%") { fail Problem { what: "the sketch has $name=\"$text\", please write a number instead of a percentage" } }
+    let n = Numbers { text: text.clone(), at: 0 }
+    n.need(name)?
+}
+
+/// Puts one shape into points.
+priv fn Pen.shape(mut p: Pen, name: str, tag: str) fails { Problem } {
+    match name {
+        "path" => p.path(attribute(tag, "d") ?? "")?,
+        "line" => {
+            p.move_to(side(tag, "x1")?, side(tag, "y1")?)
+            p.line_to(side(tag, "x2")?, side(tag, "y2")?)
+        },
+        "rect" => {
+            let (x, y, w, h) = (side(tag, "x")?, side(tag, "y")?, side(tag, "width")?, side(tag, "height")?)
+            p.move_to(x, y)
+            p.line_to(x + w, y)
+            p.line_to(x + w, y + h)
+            p.line_to(x, y + h)
+            p.close()
+        },
+        "circle" => {
+            let r = side(tag, "r")?
+            p.ellipse(side(tag, "cx")?, side(tag, "cy")?, r, r)
+        },
+        "ellipse" => p.ellipse(side(tag, "cx")?, side(tag, "cy")?, side(tag, "rx")?, side(tag, "ry")?),
+        "polyline" | "polygon" => {
+            let n = Numbers { text: attribute(tag, "points") ?? "", at: 0 }
+            while n.next() is .Some(x) {
+                let y = n.need(name)?
+                if p.lines.is_empty() { p.move_to(x, y) } else { p.line_to(x, y) }
+            }
+            if name == "polygon" { p.close() }
+        },
+        _ => { fail Problem { what: "the sketch has a <$name>, but only path, line, polyline, polygon, rect, circle, ellipse and g are known" } },
+    }
+}
+
+/// How dark a sketch is at a place, for the tests.
+priv fn dark(s: Sketch, x: u64, y: u64) -> bool { s.ink[y * s.width + x] > 127 }
+
+test "shapes, groups and frames end up where they belong" {
+    let s = Sketch.new(100, 100)
+    s.svg("<?xml version='1.0'?><svg viewBox=\"0 0 200 200\"><!-- <line/> --><g stroke-width='4'><line x1=\"20\" y1=\"20\" x2=\"180\" y2=\"20\"/></g><circle cx='100' cy='100' r='40' stroke-width=\"4\"/></svg>")?
+    assert dark(s, 50, 10) && dark(s, 10, 10) && !dark(s, 50, 14) && !dark(s, 5, 10)
+    assert dark(s, 30, 50) && dark(s, 50, 30) && dark(s, 70, 50) && !dark(s, 50, 50)
+    // White hides what is behind it, and an outline without a fill does not.
+    s.svg("<rect x='25' y='40' width='20' height='20' fill='white' stroke-width='2' stroke='black'/>")?
+    assert !dark(s, 30, 50) && dark(s, 25, 50) && dark(s, 70, 50)
+    s.svg("<path d='M 0 10 H 100' stroke='#FFF' style='stroke-width: 6'/>")?
+    assert !dark(s, 50, 10)
+}
+
+test "every letter of a path does what SVG says" {
+    let paths = [
+        "M10 50L90 50", "m10,50l80,0", "M10 50H90", "m10 50h80", "M10 50 90 50", "m10 50 80 0", "M1e1.5e2-0L90 50".replace(".5e2-0", ",50"),
+        "M10 50C30 50 70 50 90 50", "M10 50Q50 50 90 50", "M10 50S50 50 90 50", "M10 50T90 50", "M50 50 m-40 0 h80",
+    ]
+    for d in paths {
+        let s = Sketch.new(100, 100)
+        s.svg("<path stroke-width='4' d='$d'/>")?
+        assert dark(s, 11, 50) && dark(s, 50, 50) && dark(s, 88, 50) && !dark(s, 50, 45) && !dark(s, 50, 55) && !dark(s, 3, 50)
+    }
+    // Half a circle over the top, the same with flags that stick together, and the way below.
+    for d in ["M10 50A40 40 0 0 1 90 50", "M10 50a40 40 0 0180 0"] {
+        let s = Sketch.new(100, 100)
+        s.svg("<path stroke-width='4' d='$d'/>")?
+        assert dark(s, 50, 10) && !dark(s, 50, 90) && dark(s, 22, 22)
+    }
+    let below = Sketch.new(100, 100)
+    below.svg("<path stroke-width='4' d='M10 50A40 40 0 0 0 90 50Z'/>")?
+    assert dark(below, 50, 90) && !dark(below, 50, 10) && dark(below, 50, 50)
+}
+
+test "a sketch that cannot be drawn says why" {
+    let wrong = [
+        "", "a house", "<text>hi</text>", "<path d='M 10 10 X 5'/>", "<path d='M 10'/>", "<line x1='a'/>", "<circle r='10%'/>",
+        "<g transform='scale(2)'><line/></g>", "<path d='M 1 1 Z 5 5'/>", "<circle r='1e30'/>", "<line x1='1'", "<svg viewBox='0 0 0 0'/>",
+    ]
+    for text in wrong {
+        let s = Sketch.new(64, 64)
+        let told = try {
+            s.svg(text)?
+            false
+        } catch { Problem { .. } => true }
+        assert told
+    }
+}

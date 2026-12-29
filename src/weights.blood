@@ -49,7 +49,7 @@ pub fn Weights.names(w: Weights) -> Vec<str> {
     out
 }
 
-priv fn Weights.place(w: Weights, name: str) -> Place fails { Problem } {
+fn Weights.place(w: Weights, name: str) -> Place fails { Problem } {
     let .Some(p) = w.places.get_view_str(name) else { fail Problem { what: "$name is missing from the model file" } }
     Place { from: p.from, to: p.to, bytes: p.bytes, rows: p.rows, window: p.window }
 }

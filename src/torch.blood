@@ -1,0 +1,194 @@
+namespace sanguine
+
+// PyTorch keeps a model in a zip archive: the numbers of each tensor in a file of their own, and a
+// "pickle" that says which numbers belong to which name. A pickle is a small program, and running
+// one from a stranger is dangerous. This reader knows only the few steps that describe tensors, does
+// nothing but take notes, and stops at anything else.
+
+/// What the steps of a pickle put on the pile.
+priv enum Thing { Text(str), Number(u64), Row(Vec<Thing>), Nothing }
+
+@derive(Copy)
+priv struct Tape { bytes: [u8], at: u64 }
+
+const STRANGE: str = "the PyTorch file is not laid out as expected"
+
+/// The next `n` bytes.
+priv fn Tape.take(mut t: Tape, n: u64) -> [u8] fails { Problem } {
+    if n > t.bytes.len() - t.at { fail Problem { what: STRANGE } }
+    let from = t.at
+    t.at += n
+    t.bytes[from..from + n]
+}
+
+/// The next whole number of up to four bytes, the smallest byte first.
+priv fn Tape.number(mut t: Tape, n: u64) -> u64 fails { Problem } {
+    let out: u64 = 0
+    let bytes = t.take(n)?
+    for i in 0..n { out += bytes[i].to_u64() << (8 * i) }
+    out
+}
+
+/// The bytes up to the end of the line.
+priv fn Tape.line(mut t: Tape) -> str fails { Problem } {
+    let end = std.bytes.find_byte(t.bytes, t.at, t.bytes.len(), 10u8)
+    let text = std.text.from_utf8_lossy(t.take(end - t.at)?)
+    let _ = t.take(1)?
+    text
+}
+
+/// Where the files of an archive lie, by their names without the first folder.
+priv fn archive(file: [u8]) -> Map<str, (u64, u64)> fails { Problem } {
+    let out: Map<str, (u64, u64)> = Map.new()
+    if file.len() < 22 { fail Problem { what: STRANGE } }
+    // The last 22 bytes say where the table of contents is.
+    let last = Tape { bytes: file, at: file.len() - 22 }
+    if last.number(4)? != 0x06054b50 { fail Problem { what: "this is not a PyTorch file" } }
+    let _ = last.take(6)?
+    let count = last.number(2)?
+    let _ = last.take(4)?
+    let table = Tape { bytes: file, at: std.num.min(last.number(4)?, file.len()) }
+    for _ in 0..count {
+        if table.number(4)? != 0x02014b50 { fail Problem { what: STRANGE } }
+        let _ = table.take(6)?
+        if table.number(2)? != 0 { fail Problem { what: "the PyTorch file is compressed" } }
+        let _ = table.take(12)?
+        let size = table.number(4)?
+        let (name, extra, note) = (table.number(2)?, table.number(2)?, table.number(2)?)
+        let _ = table.take(8)?
+        let start = table.number(4)?
+        let path = std.text.from_utf8_lossy(table.take(name)?)
+        let _ = table.take(extra + note)?
+        // In front of the bytes is the name once more, and often padding.
+        let head = Tape { bytes: file, at: std.num.min(start, file.len()) }
+        if head.number(4)? != 0x04034b50 { fail Problem { what: STRANGE } }
+        let _ = head.take(22)?
+        let skip = head.number(2)? + head.number(2)?
+        let _ = head.take(skip)?
+        let from = head.at
+        let _ = head.take(size)?
+        out.insert(path[(path.find("/") ?? 0) + 1..].clone(), (from, from + size))
+    }
+    out
+}
+
+priv fn pop(mut pile: Vec<Thing>) -> Thing fails { Problem } {
+    pile.pop() catch { NotFound { .. } => { fail Problem { what: STRANGE } } }
+}
+
+/// The last `n` things as a row.
+priv fn gather(mut pile: Vec<Thing>, n: u64) -> Vec<Thing> fails { Problem } {
+    let out = Vec.new<Thing>()
+    for _ in 0..n { out.push(pop(mut pile)?) }
+    out.reverse()
+    out
+}
+
+/// Every name in a pickle with what it says about the tensor.
+priv fn notes(pickle: [u8]) -> Vec<(str, Thing)> fails { Problem } {
+    let t = Tape { bytes: pickle, at: 0 }
+    let out = Vec.new<(str, Thing)>()
+    let pile = Vec.new<Thing>()
+    let marks = Vec.new<u64>()
+    let kept: Map<u64, Thing> = Map.new()
+    loop {
+        let step = t.number(1)?.to_u8()
+        match step {
+            0x80 => { let _ = t.take(1)? },
+            'c' => {
+                let module = t.line()?
+                pile.push(.Text("$module.${t.line()?}"))
+            },
+            'X' => {
+                let n = t.number(4)?
+                pile.push(.Text(std.text.from_utf8_lossy(t.take(n)?)))
+            },
+            'K' => pile.push(.Number(t.number(1)?)),
+            'M' => pile.push(.Number(t.number(2)?)),
+            'J' => pile.push(.Number(t.number(4)?)),
+            '}' | 'N' | 0x88 | 0x89 => pile.push(.Nothing),
+            ')' => pile.push(.Row([])),
+            '(' => marks.push(pile.len()),
+            't' | 'u' => {
+                let mark = marks.pop() catch { NotFound { .. } => { fail Problem { what: STRANGE } } }
+                if mark > pile.len() { fail Problem { what: STRANGE } }
+                let n = pile.len() - mark
+                let row = gather(mut pile, n)?
+                if step == 't' { pile.push(.Row(move row)) } else { for i in 0..n / 2 {
+                    if row[2 * i] is .Text(name) { out.push((name.clone(), row[2 * i + 1].clone())) }
+                } }
+            },
+            0x85 | 0x86 | 0x87 => {
+                let row = gather(mut pile, step.to_u64() - 0x84)?
+                pile.push(.Row(move row))
+            },
+            // A call: what it was given says enough.
+            'R' => {
+                let given = pop(mut pile)?
+                let _ = pop(mut pile)?
+                pile.push(move given)
+            },
+            's' => {
+                let value = pop(mut pile)?
+                if pop(mut pile)? is .Text(name) { out.push((name.clone(), move value)) }
+            },
+            'b' => { let _ = pop(mut pile)? },
+            'q' | 'r' => {
+                let place = t.number(if step == 'q' { 1 } else { 4 })?
+                if pile.is_empty() { fail Problem { what: STRANGE } }
+                kept.insert(place, pile[pile.len() - 1].clone())
+            },
+            'h' | 'j' => {
+                let place = t.number(if step == 'h' { 1 } else { 4 })?
+                let .Some(thing) = kept.get_view(place) else { fail Problem { what: STRANGE } }
+                pile.push(thing.to_owned())
+            },
+            // The name of a tensor's numbers is a row that is already on the pile.
+            'Q' => (),
+            '.' => { return out },
+            _ => { fail Problem { what: "the PyTorch file wants to do more than describe tensors" } },
+        }
+    }
+}
+
+/// The numbers of a row, such as the sides of a tensor.
+priv fn sides(t: Thing) -> Vec<u64> fails { Problem } {
+    let .Row(row) = t else { fail Problem { what: STRANGE } }
+    let out = Vec.new<u64>()
+    for x in row { if x is .Number(n) { out.push(n) } else { fail Problem { what: STRANGE } } }
+    out
+}
+
+/// Opens a model that PyTorch has saved with 32 bits per weight, such as a `.bin` file from Hugging Face.
+/// Nothing in the file is run.
+pub fn Weights.open_torch(file: [u8]) -> Weights fails { Problem } {
+    let files = archive(file)?
+    let .Some(p) = files.get_view_str("data.pkl") else { fail Problem { what: "this is not a PyTorch file" } }
+    let places: Map<str, Place> = Map.new()
+    for (name, about) in notes(file[p.0..p.1])? {
+        let .Row(row) = about else { continue }
+        // Six things: the numbers, where to start in them, the sides, the steps along each side, and two more.
+        if row.len() != 6 { continue }
+        let .Row(store) = row[0] else { fail Problem { what: STRANGE } }
+        if store.len() != 5 { fail Problem { what: STRANGE } }
+        if !(store[1] is .Text(kind) && kind == "torch.FloatStorage") { fail Problem { what: "$name does not have 32 bits per number" } }
+        let .Text(key) = store[2] else { fail Problem { what: STRANGE } }
+        let .Number(start) = row[1] else { fail Problem { what: STRANGE } }
+        let (shape, steps) = (sides(row[2])?, sides(row[3])?)
+        if shape.len() != steps.len() { fail Problem { what: STRANGE } }
+        let count: u64 = 1
+        for i in 0..shape.len() {
+            let side = shape.len() - 1 - i
+            if steps[side] != count || shape[side] == 0 || shape[side] > 0xffffffff / count { fail Problem { what: "the numbers of $name are not in a row" } }
+            count *= shape[side]
+        }
+        let .Some(at) = files.get_view_str("data/$key") else { fail Problem { what: "the numbers of $name are missing" } }
+        let from = at.0 + start * 4
+        if from + count * 4 > at.1 { fail Problem { what: "the numbers of $name are missing" } }
+        places.insert(name.clone(), Place {
+            from, to: from + count * 4, bytes: false,
+            rows: if shape.is_empty() { 1 } else { shape[0] }, window: if shape.len() == 4 { shape[3] } else { 1 },
+        })
+    }
+    Weights { data: file, places, dot: fastest() }
+}

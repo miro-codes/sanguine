@@ -16,6 +16,9 @@ const PLAIN: [u8; 5] = [8, 2, 0, 0, 0]
 /// The name of our text chunk, uncompressed and without a language.
 const LABEL: [u8; 13] = [0x73, 0x61, 0x6e, 0x67, 0x75, 0x69, 0x6e, 0x65, 0, 0, 0, 0, 0]
 
+/// The name of our chunk for the sketch behind a picture. Its letters tell other programs to skip it.
+const DRAWING: [u8; 4] = [0x73, 0x6b, 0x54, 0x63]
+
 priv fn chunk(mut out: Vec<u8>, kind: [u8], body: [u8]) {
     out.push_u32_be(body.len().to_u32())
     let from = out.len()
@@ -31,8 +34,8 @@ priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
     if da <= db && da <= dc { a } else if db <= dc { b } else { c }
 }
 
-/// The picture as a PNG file, with one line of text inside, such as its recipe.
-pub fn Picture.png(p: Picture, note: str) -> Vec<u8> {
+/// The picture as a PNG file, with one line of text inside, such as its recipe, and the sketch it follows.
+pub fn Picture.png(p: Picture, note: str, sketch: Option<Sketch> = .None) -> Vec<u8> {
     let out = Vec.new<u8>()
     out.push_bytes(SIGNATURE)
     let head = Vec.new<u8>()
@@ -44,6 +47,13 @@ pub fn Picture.png(p: Picture, note: str) -> Vec<u8> {
     text.push_bytes(LABEL)
     text.push_str(note)
     chunk(mut out, b"iTXt", text)
+    if sketch is .Some(s) {
+        let body = Vec.new<u8>()
+        body.push_u32_be(s.width.to_u32())
+        body.push_u32_be(s.height.to_u32())
+        body.push_bytes(std.compress.deflate.deflate_zlib(s.ink))
+        chunk(mut out, DRAWING, body)
+    }
     let row = p.width * 3
     let raw = Vec.with_capacity<u8>((row + 1) * p.height)
     for y in 0..p.height {
@@ -70,30 +80,41 @@ priv fn unpacked(packed: [u8], room: u64) -> Option<Vec<u8>> {
     }
 }
 
-/// Reads back a PNG that `Picture.png` wrote: the picture and its line of text. A file from elsewhere,
-/// or one that a website has converted, is `None`.
-pub fn Picture.read(file: [u8]) -> Option<(Picture, str)> {
+/// One part of a PNG file.
+@derive(Copy)
+priv struct Chunk { kind: [u8], body: [u8] }
+
+/// All parts of a PNG file, unless it is something else or damaged.
+priv fn chunks(file: [u8]) -> Option<Vec<Chunk>> {
     if file.len() < 8 || !std.bytes.eq(file[0..8], SIGNATURE) { return .None }
-    let (width, height): (u64, u64) = (0, 0)
-    let note = Option<str>.None
-    let packed = Vec.new<u8>()
+    let out = Vec.new<Chunk>()
     let at: u64 = 8
     while at + 12 <= file.len() {
         let n = std.bytes.load_u32_be(file, at).to_u64()
         if n > file.len() - at - 12 { return .None }
-        let kind = file[at + 4..at + 8]
-        let body = file[at + 8..at + 8 + n]
         if std.bytes.load_u32_be(file, at + 8 + n) != std.hash.crc32(file[at + 4..at + 8 + n]) { return .None }
-        if std.bytes.eq(kind, b"IHDR") {
-            if n != 13 || !std.bytes.eq(body[8..], PLAIN) { return .None }
-            width = std.bytes.load_u32_be(body, 0).to_u64()
-            height = std.bytes.load_u32_be(body, 4).to_u64()
-        }
-        if std.bytes.eq(kind, b"iTXt") && n > LABEL.len() && std.bytes.eq(body[0..LABEL.len()], LABEL) {
-            note = .Some(std.text.from_utf8_lossy(body[LABEL.len()..]))
-        }
-        if std.bytes.eq(kind, b"IDAT") { packed.push_bytes(body) }
+        out.push(Chunk { kind: file[at + 4..at + 8], body: file[at + 8..at + 8 + n] })
         at += n + 12
+    }
+    .Some(out)
+}
+
+/// Reads back a PNG that `Picture.png` wrote: the picture and its line of text. A file from elsewhere,
+/// or one that a website has converted, is `None`.
+pub fn Picture.read(file: [u8]) -> Option<(Picture, str)> {
+    let (width, height): (u64, u64) = (0, 0)
+    let note = Option<str>.None
+    let packed = Vec.new<u8>()
+    for c in chunks(file)? {
+        if std.bytes.eq(c.kind, b"IHDR") {
+            if c.body.len() != 13 || !std.bytes.eq(c.body[8..], PLAIN) { return .None }
+            width = std.bytes.load_u32_be(c.body, 0).to_u64()
+            height = std.bytes.load_u32_be(c.body, 4).to_u64()
+        }
+        if std.bytes.eq(c.kind, b"iTXt") && c.body.len() > LABEL.len() && std.bytes.eq(c.body[0..LABEL.len()], LABEL) {
+            note = .Some(std.text.from_utf8_lossy(c.body[LABEL.len()..]))
+        }
+        if std.bytes.eq(c.kind, b"IDAT") { packed.push_bytes(c.body) }
     }
     if width == 0 || height == 0 || width > 65536 || height > 65536 { return .None }
     let row = width * 3

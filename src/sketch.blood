@@ -1,0 +1,238 @@
+namespace sanguine
+
+/// A drawing for a picture to follow: one byte for every pixel, from 0 for paper to 255 for a line.
+pub struct Sketch {
+    pub width: u64
+    pub height: u64
+    pub ink: Vec<u8>
+}
+
+/// Empty paper.
+pub fn Sketch.new(width: u64, height: u64) -> Sketch { Sketch { width, height, ink: Vec.zeroed_u8(width * height) } }
+
+/// Whether there is nothing on it.
+pub fn Sketch.is_blank(s: Sketch) -> bool {
+    for i in s.ink { if i != 0 { return false } }
+    true
+}
+
+/// Sixteen hex digits that stand for the whole drawing.
+pub fn Sketch.fingerprint(s: Sketch) -> str {
+    let all = Vec.with_capacity<u8>(s.ink.len() + 16)
+    all.push_u64_le(s.width)
+    all.push_u64_le(s.height)
+    all.push_bytes(s.ink)
+    std.enc.hex_str(std.crypto.sha256(all))[0..16].clone()
+}
+
+/// The same drawing in another size. It keeps its proportions, with empty paper around it where it does
+/// not fill the new size. Every pixel is the average of the old ones it covers, in whole numbers, so
+/// that it comes out the same everywhere.
+pub fn Sketch.fit(s: Sketch, width: u64, height: u64) -> Sketch {
+    if s.width == width && s.height == height { return s.clone() }
+    let (wide, tall) = (width, height)
+    if s.width * height > s.height * width { tall = std.num.max(s.height * width / s.width, 1) } else { wide = std.num.max(s.width * height / s.height, 1) }
+    let (left, top) = ((width - wide) / 2, (height - tall) / 2)
+    let out = Sketch.new(width, height)
+    for y in 0..tall { for x in 0..wide {
+        // Counted in parts so small that both the old and the new pixels are whole numbers of them.
+        let (x0, x1, y0, y1) = (x * s.width, (x + 1) * s.width, y * s.height, (y + 1) * s.height)
+        let sum: u64 = 0
+        for v in y0 / tall..(y1 + tall - 1) / tall {
+            let down = std.num.min(y1, (v + 1) * tall) - std.num.max(y0, v * tall)
+            for u in x0 / wide..(x1 + wide - 1) / wide {
+                let across = std.num.min(x1, (u + 1) * wide) - std.num.max(x0, u * wide)
+                sum += s.ink[v * s.width + u].to_u64() * down * across
+            }
+        }
+        out.ink[(top + y) * width + left + x] = ((sum + s.width * s.height / 2) / (s.width * s.height)).to_u8()
+    } }
+    out
+}
+
+/// The drawing as a picture to look at: dark lines on white paper.
+pub fn Sketch.picture(s: Sketch) -> Picture {
+    let rgb = Vec.with_capacity<u8>(s.ink.len() * 3)
+    for i in s.ink { for _ in 0..3 { rgb.push(255 - i) } }
+    Picture { width: s.width, height: s.height, rgb }
+}
+
+/// Reads a drawing from a file, in the size of the picture it is for: an SVG file, a picture that
+/// Sanguine drew from a sketch, or any other PNG file with dark lines on light or see-through paper.
+pub fn Sketch.read(file: [u8], width: u64, height: u64) -> Sketch fails { Problem } {
+    let start: u64 = if std.bytes.starts_with(file, b"\xef\xbb\xbf") { 3 } else { 0 }
+    while start < file.len() && std.text.is_ascii_space(file[start]) { start += 1 }
+    if start < file.len() && file[start] == '<' {
+        let s = Sketch.new(width, height)
+        s.svg(std.text.from_utf8_lossy(file[start..]))?
+        return s
+    }
+    let s = if Sketch.inside(file) is .Some(old) { old } else { Sketch.open(file)? }
+    s.fit(width, height)
+}
+
+/// One number of a pixel, from 0 to 255, however many bits it takes in the file.
+priv fn sample(line: [u8], bit: u64, depth: u64) -> u64 {
+    if depth >= 8 { return line[bit / 8].to_u64() }
+    let most = (1u64 << depth) - 1
+    ((line[bit / 8].to_u64() >> (8 - depth - bit % 8)) & most) * 255 / most
+}
+
+/// Reads a drawing from a PNG file of any program.
+priv fn Sketch.open(file: [u8]) -> Sketch fails { Problem } {
+    let .Some(parts) = chunks(file) else { fail Problem { what: "the sketch is neither a PNG nor an SVG file, or it is damaged" } }
+    let (width, height, depth, kind): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let packed = Vec.new<u8>()
+    let colors = Vec.new<u8>()
+    let clear = Vec.new<u8>()
+    for c in parts {
+        if std.bytes.eq(c.kind, b"IHDR") && c.body.len() == 13 {
+            width = std.bytes.load_u32_be(c.body, 0).to_u64()
+            height = std.bytes.load_u32_be(c.body, 4).to_u64()
+            depth = c.body[8].to_u64()
+            kind = c.body[9].to_u64()
+            if c.body[12] != 0 { fail Problem { what: "the sketch is an interlaced PNG file, please save it without that" } }
+        }
+        if std.bytes.eq(c.kind, b"PLTE") { colors.push_bytes(c.body) }
+        if std.bytes.eq(c.kind, b"tRNS") { clear.push_bytes(c.body) }
+        if std.bytes.eq(c.kind, b"IDAT") { packed.push_bytes(c.body) }
+    }
+    // Gray, red green blue, numbered colors, gray and clearness, red green blue and clearness.
+    let per: u64 = match kind { 0 | 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => 0 }
+    if per == 0 || width == 0 || height == 0 || width > 8192 || height > 8192 { fail Problem { what: "the sketch is larger than 8192 pixels, or no picture at all" } }
+    if !(depth == 8 || (per == 1 && (depth == 1 || depth == 2 || depth == 4)) || (kind != 3 && depth == 16)) { fail Problem { what: "the sketch is not a valid PNG file" } }
+    let row = (width * per * depth + 7) / 8
+    let back = std.num.max(per * depth / 8, 1)
+    let .Some(raw) = unpacked(packed, (row + 1) * height) else { fail Problem { what: "the sketch is a damaged PNG file" } }
+    if raw.len() != (row + 1) * height { fail Problem { what: "the sketch is a damaged PNG file" } }
+    let out = Sketch.new(width, height)
+    let above = Vec.zeroed_u8(row)
+    let line = Vec.zeroed_u8(row)
+    for y in 0..height {
+        let from = raw.view_of()[y * (row + 1)..(y + 1) * (row + 1)]
+        for i in 0..row {
+            let left: u8 = if i >= back { line[i - back] } else { 0 }
+            let corner: u8 = if i >= back { above[i - back] } else { 0 }
+            let guess: u8 = match from[0] {
+                0 => 0,
+                1 => left,
+                2 => above[i],
+                3 => ((left.to_u64() + above[i].to_u64()) / 2).to_u8(),
+                4 => paeth(left, above[i], corner),
+                _ => { fail Problem { what: "the sketch is a damaged PNG file" } },
+            }
+            line[i] = from[1 + i].wrapping_add(guess)
+        }
+        for x in 0..width {
+            let v: [u64; 4] = [0; 4]
+            for i in 0..per { v[i] = sample(line, (x * per + i) * depth, depth) }
+            let (r, g, b, a) = match kind {
+                0 => (v[0], v[0], v[0], 255u64),
+                2 => (v[0], v[1], v[2], 255u64),
+                4 => (v[0], v[0], v[0], v[1]),
+                6 => (v[0], v[1], v[2], v[3]),
+                _ => {
+                    // The number of a color, not a shade.
+                    let n = if depth == 8 { v[0] } else { v[0] * ((1 << depth) - 1) / 255 }
+                    if n * 3 + 3 > colors.len() { fail Problem { what: "the sketch is a damaged PNG file" } }
+                    (colors[n * 3].to_u64(), colors[n * 3 + 1].to_u64(), colors[n * 3 + 2].to_u64(), if n < clear.len() { clear[n].to_u64() } else { 255 })
+                },
+            }
+            let light = (r * 77 + g * 150 + b * 29) / 256
+            out.ink[y * width + x] = ((255 - light) * a / 255).to_u8()
+        }
+        std.mem.swap(mut above, mut line)
+    }
+    out
+}
+
+/// The sketch that a picture was drawn from, if its PNG file has one inside.
+pub fn Sketch.inside(file: [u8]) -> Option<Sketch> {
+    for c in chunks(file)? {
+        if !std.bytes.eq(c.kind, DRAWING) || c.body.len() < 8 { continue }
+        let (width, height) = (std.bytes.load_u32_be(c.body, 0).to_u64(), std.bytes.load_u32_be(c.body, 4).to_u64())
+        if width == 0 || height == 0 || width > 2048 || height > 2048 { return .None }
+        let ink = unpacked(c.body[8..], width * height)?
+        return if ink.len() == width * height { .Some(Sketch { width, height, ink }) } else { .None }
+    }
+    .None
+}
+
+/// A PNG file made by hand, to test what other programs write.
+priv fn strange_png(width: u64, height: u64, depth: u8, kind: u8, colors: [u8], clear: [u8], rows: [u8]) -> Vec<u8> {
+    let out = SIGNATURE.to_vec()
+    let head = Vec.new<u8>()
+    head.push_u32_be(width.to_u32())
+    head.push_u32_be(height.to_u32())
+    for b in [depth, kind, 0u8, 0u8, 0u8] { head.push(b) }
+    chunk(mut out, b"IHDR", head)
+    if colors.len() > 0 { chunk(mut out, b"PLTE", colors) }
+    if clear.len() > 0 { chunk(mut out, b"tRNS", clear) }
+    chunk(mut out, b"IDAT", std.compress.deflate.deflate_zlib(rows))
+    chunk(mut out, b"IEND", b"")
+    out
+}
+
+test "a sketch reads PNG files of every kind" {
+    // The same drawing every time: one line, half a line, paper and paper again.
+    let files = [
+        strange_png(4, 1, 8, 0, b"", b"", [0u8, 0, 128, 255, 255]),
+        strange_png(4, 1, 8, 0, b"", b"", [1u8, 0, 128, 127, 0]),
+        strange_png(4, 1, 16, 0, b"", b"", [0u8, 0, 0, 128, 0, 255, 255, 255, 255]),
+        strange_png(4, 1, 8, 2, b"", b"", [0u8, 0, 0, 0, 128, 128, 128, 255, 255, 255, 255, 255, 255]),
+        strange_png(4, 1, 8, 6, b"", b"", [0u8, 0, 0, 0, 255, 0, 0, 0, 127, 9, 9, 9, 0, 255, 255, 255, 255]),
+        strange_png(4, 1, 8, 4, b"", b"", [0u8, 0, 255, 0, 127, 0, 0, 255, 255]),
+        strange_png(4, 1, 2, 3, [255u8, 255, 255, 0, 0, 0, 128, 128, 128], b"", [0u8, 0b01100000]),
+        strange_png(4, 1, 8, 3, [255u8, 255, 255, 0, 0, 0, 0, 0, 0], [255u8, 255, 127], [0u8, 1, 2, 0, 0]),
+    ]
+    for f in files {
+        let s = Sketch.open(f)?
+        assert s.width == 4 && s.height == 1
+        assert s.ink[0] == 255 && s.ink[1] == 127 && s.ink[2] == 0 && s.ink[3] == 0
+    }
+    // The filters that look at the row above: up, average and paeth.
+    let f = strange_png(2, 4, 8, 0, b"", b"", [0u8, 10, 20, 2, 5, 5, 3, 3, 3, 4, 1, 1])
+    let s = Sketch.open(f)?
+    let rows: [u8; 8] = [10, 20, 15, 25, 10, 20, 11, 21]
+    for i in 0..8 { assert s.ink[i] == 255 - rows[i] }
+    let wrong = [
+        b"GIF89a".to_vec(), strange_png(4, 1, 8, 0, b"", b"", [0u8, 1]), strange_png(4, 1, 8, 0, b"", b"", [9u8, 0, 0, 0, 0]),
+        strange_png(4, 1, 8, 3, [0u8, 0, 0], b"", [0u8, 0, 0, 0, 7]), strange_png(4, 1, 3, 0, b"", b"", [0u8, 0, 0]), strange_png(0, 1, 8, 0, b"", b"", [0u8]),
+        strange_png(4000000000, 4000000000, 8, 6, b"", b"", [0u8]),
+    ]
+    for w in wrong {
+        let told = try {
+            let _ = Sketch.open(w)?
+            false
+        } catch { Problem { .. } => true }
+        assert told
+    }
+}
+
+test "a sketch keeps its proportions and its ink in another size" {
+    let s = Sketch.new(4, 2)
+    for i in 0..8 { s.ink[i] = 200 }
+    let big = s.fit(8, 8)
+    for y in 0..8 { for x in 0..8 { assert big.ink[y * 8 + x] == (if y >= 2 && y < 6 { 200u8 } else { 0 }) } }
+    let fine = Sketch.new(6, 6)
+    fine.ink[0] = 255
+    let small = fine.fit(4, 4)
+    // One and a half old pixels wide and high: 255 of 2.25 parts.
+    assert small.ink[0] == 113 && small.ink[1] == 0 && small.ink[4] == 0
+    assert big.fit(8, 8).fingerprint() == big.fingerprint() && big.fingerprint() != small.fingerprint()
+}
+
+test "a sketch travels inside the picture" {
+    let s = Sketch.new(64, 128)
+    s.stroke((10.0, 10.0), (50.0, 100.0), 5.0)
+    let p = Picture { width: 1, height: 1, rgb: [1, 2, 3] }
+    let file = p.png("a note", .Some(s.clone()))
+    let .Some(back) = Sketch.inside(file) else { assert false }
+    assert back.fingerprint() == s.fingerprint()
+    let .Some((same, note)) = Picture.read(file) else { assert false }
+    assert note == "a note" && same.rgb.len() == 3
+    assert Sketch.inside(p.png("a note")) is .None
+    assert Sketch.read(file, 64, 128)?.fingerprint() == s.fingerprint()
+    // Drawn, shown as a picture and read back, it is still the same.
+    assert Sketch.read(s.picture().png(""), 64, 128)?.fingerprint() == s.fingerprint()
+}
