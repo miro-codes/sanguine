@@ -1,0 +1,182 @@
+namespace app
+
+/// Draws a picture from a sentence. The same line gives the same picture on every computer.
+@derive(cli.Command)
+@cli.Command(after_help: "Examples:\n  sanguine a red fox in the snow\n  sanguine \"a red fox in the snow, oil painting\" --seed 7 --size 768x512\n  sanguine \"sanguine1 seed=7 512x512 a red fox in the snow\"")
+pub struct Options {
+    @cli.Command(positional: true, help: "What to draw, in English, or a recipe line. Leave it out and Sanguine asks")
+    sentence: Vec<str>,
+    @cli.Command(short: "s", help: "Which picture to draw for the sentence [default: a random one]")
+    seed: Option<u64>,
+    @cli.Command(help: "Width x height, each a multiple of 64 up to 2048", default: "512x512")
+    size: str,
+    @cli.Command(short: "n", help: "How many pictures to draw, each with the next seed", default: "1")
+    count: u64,
+    @cli.Command(short: "o", help: "The PNG file to write [default: named after the sentence]")
+    out: Option<str>,
+    @cli.Command(help: "Show each picture when it is done")
+    open: bool,
+    @cli.Command(help: "Redraw PNG files from the recipes inside them and compare every pixel")
+    check: bool,
+    @cli.Command(help: "Use this model file instead of the one from the first start")
+    model: Option<str>,
+}
+
+/// A file name that says what is in the picture: `a-red-fox-in-the-snow-7.png`.
+priv fn name_for(r: sanguine.Recipe) -> str {
+    let name = ""
+    for word in std.text.lower(r.sentence).split(" ") {
+        let clean = ""
+        for i in 0..word.len() { if std.text.is_ascii_alnum(word.byte(i)) { clean.push(word[i..i + 1]) } }
+        if clean.is_empty() { continue }
+        if name.len() + clean.len() > 60 { break }
+        name.push(clean)
+        name.push("-")
+    }
+    if name.is_empty() { name = "picture-" }
+    let c = r.canvas
+    if c.width == 512 && c.height == 512 { "$name${c.seed}.png" } else { "$name${c.seed}-${c.width}x${c.height}.png" }
+}
+
+/// Opens a picture the way a double click would.
+priv fn show(path: str) needs { std.sys.Process, std.sys.Stdio } {
+    let (program, args): (str, Vec<str>) = match std.os.target() {
+        .Windows => ("rundll32", ["url.dll,FileProtocolHandler", path.clone()]),
+        .MacOs => ("open", [path.clone()]),
+        _ => ("sh", ["-c", "xdg-open \"$1\" >/dev/null 2>&1 &", "sh", path.clone()]),
+    }
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    try { let _ = std.sys.Process.run_status(c)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("  (no program found to show it, but the file is there)")
+    }
+}
+
+/// The sizes and seeds to start from: those of a recipe line, or those of the options.
+priv fn recipe(o: Options, sentence: str) -> sanguine.Recipe needs { std.sys.Random } fails { Trouble, std.os.Errno } {
+    if sanguine.Recipe.read(sentence) is .Some(r) { return r }
+    let .Some((width, height)) = sanguine.read_size(o.size) else { fail Trouble { what: "--size wants two numbers such as 768x512" } }
+    let seed = o.seed ?? std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0) % 1000000
+    sanguine.Recipe { sentence: sentence.clone(), canvas: sanguine.Canvas { seed, width, height } }
+}
+
+priv fn draw(model: sanguine.Model, o: Options, sentence: str, show_it: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { Trouble, sanguine.Problem, std.sys.IoError, std.os.Errno } {
+    let first = recipe(o, sentence)?
+    for i in 0..o.count {
+        let r = sanguine.Recipe { sentence: first.sentence.clone(), canvas: first.canvas }
+        r.canvas.seed = first.canvas.seed.wrapping_add(i)
+        let t0 = std.perf.now_ns()
+        let picture = model.draw(r.sentence, r.canvas)?
+        let tenths = (std.perf.now_ns() - t0) / 100000000
+        let path = name_for(r)
+        if o.out is .Some(name) {
+            path = name.clone()
+            if o.count > 1 { path = "${name.strip_suffix(".png") ?? name}-${r.canvas.seed}.png" }
+        }
+        std.sys.Fs.write(path, picture.png(r.line()))?
+        std.sys.Stdio.write_out("$path  (${tenths / 10}.${tenths % 10} s)\n  recipe       ${r.line()}\n  fingerprint  ${picture.fingerprint()}\n")?
+        if show_it { show(path) }
+    }
+}
+
+/// Asks for one sentence after the other. From a pipe or a file it takes one sentence per line.
+priv fn ask(model: sanguine.Model, o: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { Trouble, std.sys.IoError, std.os.Errno } {
+    let talk = std.sys.Stdio.is_tty(0)
+    if talk { std.sys.Stdio.write_out("What do you want to see? Write it in English and press Enter. An empty line ends Sanguine.\n")? }
+    let typed = std.bytes.Bytes.new()
+    loop {
+        if talk { std.sys.Stdio.write_out("\n> ")? }
+        let end = std.bytes.find_byte(typed.view_of(), 0, typed.len(), 10u8)
+        let more = true
+        while end == typed.len() && more {
+            more = std.sys.Stdio.read_in_max(mut typed, 4096)? > 0
+            end = std.bytes.find_byte(typed.view_of(), 0, typed.len(), 10u8)
+        }
+        let line = std.text.from_utf8_lossy(typed.view_of()[0..end]).trim()
+        let rest = std.bytes.Bytes.new()
+        if end < typed.len() { rest.push_bytes(typed.view_of()[end + 1..]) }
+        typed = move rest
+        if line.is_empty() {
+            if talk || !more { return }
+            continue
+        }
+        try { draw(model, o, line, talk || o.open)? } catch {
+            sanguine.Problem { what } => std.sys.Stdio.eprintln("sanguine: $what"),
+            _ => ?,
+        }
+    }
+}
+
+/// Every PNG among `names`, and in the folders among them.
+priv fn pictures(names: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Vec.new<str>()
+    for name in names {
+        if std.sys.Fs.stat(name)?.kind is .Dir {
+            let inside = [e.name.clone() for e in std.sys.Fs.list(name)? if e.name.ends_with(".png")]
+            inside.sort()
+            for n in inside { out.push(std.path.join(name, n)) }
+        } else { out.push(name.clone()) }
+    }
+    out
+}
+
+/// Draws every picture again from the recipe inside it. True if all of them came out the same.
+priv fn check(model: sanguine.Model, names: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { sanguine.Problem, std.sys.IoError } {
+    let all = true
+    for path in pictures(names)? {
+        let verdict = "no recipe inside, or not written by Sanguine"
+        if sanguine.Picture.read(std.sys.Fs.read(path)?) is .Some((old, note)) {
+            if sanguine.Recipe.read(note) is .Some(r) {
+                let new = model.draw(r.sentence, r.canvas)?
+                let off: u64 = 0
+                if new.rgb.len() == old.rgb.len() {
+                    for i in 0..new.rgb.len() { if new.rgb[i] != old.rgb[i] { off += 1 } }
+                } else { off = new.rgb.len() }
+                verdict = if off == 0 { "same, to the last bit" } else { "different in $off of ${new.rgb.len()} numbers" }
+            }
+        }
+        if !verdict.starts_with("same") { all = false }
+        std.sys.Stdio.write_out("$path  $verdict\n")?
+    }
+    all
+}
+
+priv fn run(o: Options) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { Trouble, sanguine.Problem, std.sys.IoError, std.os.Errno } {
+    // Mistakes come up before a long download, not after it.
+    let sentence = std.text.join(o.sentence, " ")
+    recipe(o, sentence)?.canvas.check()?
+    if o.check && o.sentence.is_empty() { fail Trouble { what: "--check wants PNG files, or a folder of them" } }
+    if o.out is .Some(_) { if o.sentence.is_empty() { fail Trouble { what: "--out names one picture, so it needs a sentence" } } }
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(model_file(o.model)?))?
+    defer close(move file)
+    let model = sanguine.Model.open(file.view_of())?
+    if o.check { return check(model, o.sentence)? }
+    if o.sentence.is_empty() { ask(model, o)? } else { draw(model, o, sentence, o.open)? }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let trouble = try {
+        let o = cli.parse_versioned<Options>("sanguine", "0.1.0", std.os.args())?
+        provide { std.tasks.PoolTasks } { return if run(o)? { 0 } else { 1 } }
+    } catch {
+        Trouble { what } => what,
+        sanguine.Problem { what } => what,
+        std.sys.IoError { path, kind } => "$path: ${kind.message()}",
+        std.os.Errno { .. } => "the system gave no random number, please choose one with --seed",
+        u => { return cli.report(u) },
+    }
+    std.sys.Stdio.eprintln("sanguine: $trouble")
+    1
+}
+
+test "file names say what is in the picture" {
+    let r = sanguine.Recipe { sentence: "A red fox, sitting  in the snow!", canvas: sanguine.Canvas { seed: 7 } }
+    assert name_for(r) == "a-red-fox-sitting-in-the-snow-7.png"
+    r.canvas.width = 768
+    assert name_for(r) == "a-red-fox-sitting-in-the-snow-7-768x512.png"
+    r.sentence = "日本"
+    assert name_for(r) == "picture-7-768x512.png"
+    r.sentence = "../../etc/passwd"
+    assert name_for(r) == "etcpasswd-7-768x512.png"
+}

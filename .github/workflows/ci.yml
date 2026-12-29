@@ -1,0 +1,185 @@
+name: Tests
+
+# Builds Sanguine for every system it supports and lets each of them draw the pictures in gallery/ again.
+# A single pixel that comes out different stops everything. A tag such as v0.1.0 also publishes a release.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The programs keep the picture model here. It is fetched from its authors and never published by us.
+  SANGUINE_HOME: ${{ github.workspace }}/model
+  MODEL: sdxs-512-6765633c
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    name: Unit tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+      - run: blood check
+      - run: blood lint
+      - run: blood test --release
+
+  build:
+    name: Build for ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { name: linux-x86_64-compatible, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, cpu: generic }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, cpu: generic }
+          - { name: macos-arm64, os: macos-15, target: aarch64-apple-darwin }
+          - { name: macos-x86_64, os: macos-15, target: x86_64-apple-darwin }
+          - { name: windows-x86_64, os: windows-2025, target: x86_64-pc-windows-msvc }
+          - { name: windows-x86_64-compatible, os: windows-2025, target: x86_64-pc-windows-msvc, cpu: generic }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+      - name: Build
+        run: |
+          if [ -n "${{ matrix.cpu }}" ]; then export BLOOD_CPU=${{ matrix.cpu }}; fi
+          mkdir -p out files
+          program=files/sanguine; if [ "$RUNNER_OS" = Windows ]; then program=files/sanguine.exe; fi
+          blood build app.main --target ${{ matrix.target }} -o "$program"
+          cp LICENSE files/
+      - name: Pack
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell -Command "Compress-Archive files/* out/sanguine-${{ matrix.name }}.zip"
+          else
+            tar -czf out/sanguine-${{ matrix.name }}.tar.gz -C files sanguine LICENSE
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sanguine-${{ matrix.name }}
+          path: out/*
+
+  pictures:
+    name: Pictures on ${{ matrix.name }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04 }
+          - { name: linux-x86_64-compatible, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: macos-arm64, os: macos-15 }
+          - { name: macos-x86_64, os: macos-15-intel }
+          - { name: windows-x86_64, os: windows-2025 }
+          - { name: windows-x86_64-compatible, os: windows-2025 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: sanguine-${{ matrix.name }}
+      - name: Unpack
+        run: if [ "$RUNNER_OS" = Windows ]; then unzip -q sanguine-*.zip; else tar -xzf sanguine-*.tar.gz; fi
+      - uses: actions/cache@v6
+        with:
+          path: model
+          key: model-${{ env.MODEL }}-${{ matrix.name }}
+      - name: Draw something, as on the first start
+        run: ./sanguine a red fox in the snow --seed 7 --size 256x256
+      - name: Draw every picture again and compare
+        run: ./sanguine --check gallery
+
+  wasm:
+    name: Pictures in WebAssembly
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+      - uses: actions/download-artifact@v8
+        with:
+          name: sanguine-linux-x86_64
+      - uses: actions/cache@v6
+        with:
+          path: model
+          key: model-${{ env.MODEL }}-linux-x86_64
+      - name: Build
+        run: |
+          tar -xzf sanguine-linux-x86_64.tar.gz
+          mkdir -p out
+          blood build web --target wasm32-unknown-unknown --emit cdylib -o sanguine.wasm
+          tar -czf out/sanguine-wasm.tar.gz sanguine.wasm LICENSE -C web sanguine.mjs
+      - name: Draw the same picture both ways
+        run: |
+          ./sanguine a red fox in the snow --seed 7 | tee here.txt
+          node web/check.mjs sanguine.wasm model/sdxs-512.sanguine "a red fox in the snow" 7 | tee there.txt
+          diff <(grep -oE '[0-9a-f]{16}$' here.txt) <(grep -oE '[0-9a-f]{16}$' there.txt)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sanguine-wasm
+          path: out/*
+
+  release:
+    name: Publish the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [tests, build, pictures, wasm]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Compare the version and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -xzf files/sanguine-linux-x86_64.tar.gz sanguine
+          test "v$(./sanguine --version)" = "$GITHUB_REF_NAME"
+          cd files
+          sha256sum sanguine-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Sanguine ${GITHUB_REF_NAME#v}" \
+            --notes-file ../docs/releases/"$GITHUB_REF_NAME".md sanguine-* SHA256SUMS
+
+  install:
+    name: Install it like everybody else (${{ matrix.os }})
+    needs: release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+    steps:
+      - name: Linux and macOS
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/install.sh" | sh
+          test "v$(~/.local/bin/sanguine --version)" = "$GITHUB_REF_NAME"
+      - name: Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          irm "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_REF_NAME/install.ps1" | iex
+          if ("v$(sanguine --version)" -ne $env:GITHUB_REF_NAME) { throw 'The program does not start.' }

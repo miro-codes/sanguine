@@ -1,0 +1,207 @@
+namespace sanguine
+
+// SDXS-512-DreamShaper: a text model, a U-Net that finds the noise in one step, and a small decoder.
+// Layer names are those of the published files.
+
+/// What to draw on, and which of the endless pictures for a sentence to draw.
+@derive(Copy)
+pub struct Canvas {
+    pub seed: u64 = 1
+    pub width: u64 = 512
+    pub height: u64 = 512
+}
+
+/// The picture model, ready to draw. It borrows the bytes of the model file, so nothing is copied.
+pub struct Model {
+    parts: Weights
+    vocabulary: Vocabulary
+}
+
+/// Opens the bytes of a model file, as `Shrinker` writes it.
+pub fn Model.open(file: [u8]) -> Model from { file } fails { Problem } {
+    let parts = Weights.open(file)?
+    let merges = parts.raw("merges")?
+    let vocabulary = Vocabulary.read(std.text.from_utf8_lossy(merges))?
+    Model { parts, vocabulary }
+}
+
+/// From a sentence to a picture: `model.draw("a red fox in the snow", seed: 7)`.
+pub fn Model.draw(m: Model, sentence: str, on: Canvas = Canvas {}) -> Picture needs { std.tasks.Tasks } fails { Problem } {
+    on.check()?
+    m.paint(m.read(sentence)?, on)?
+}
+
+/// Pictures come in steps of 64 pixels, because the U-Net halves them three times after the decoder's
+/// factor of eight.
+pub fn Canvas.check(on: Canvas) fails { Problem } {
+    for side in [on.width, on.height] {
+        if side == 0 || side > 2048 || side % 64 != 0 {
+            fail Problem { what: "width and height must be multiples of 64, from 64 to 2048" }
+        }
+    }
+}
+
+const TEXT: u64 = 768
+
+/// What a sentence means to the model: 768 channels for each of 77 words, in one row.
+/// Blend two of these and you get a picture between two sentences. The last three places are padding.
+pub fn Model.read(m: Model, sentence: str) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
+    let w = m.parts
+    let tokens = m.vocabulary.tokens(sentence)
+    let words = w.layer("text.text_model.embeddings.token_embedding", 49408 * TEXT, 49408)?
+    let places = w.layer("text.text_model.embeddings.position_embedding", WORDS * TEXT, WORDS)?
+    let x = Tensor.zeros(TEXT, 1, 80)
+    for i in 0..WORDS { for c in 0..TEXT {
+        x.data[c * 80 + i] = words.at(tokens[i].to_u64(), c, TEXT) + places.at(i, c, TEXT)
+    } }
+    for l in 0..12 {
+        let name = "text.text_model.encoder.layers.$l"
+        let h = layer_norm(x, w.layer("$name.layer_norm1", TEXT, TEXT)?)
+        let q = linear(h, w.layer("$name.self_attn.q_proj", TEXT * TEXT, TEXT)?, TEXT)
+        let k = linear(h, w.layer("$name.self_attn.k_proj", TEXT * TEXT, TEXT)?, TEXT)
+        let v = linear(h, w.layer("$name.self_attn.v_proj", TEXT * TEXT, TEXT)?, TEXT)
+        let seen = attention(q, k, v, heads: 12, tokens: WORDS, causal: true)
+        add(mut x, linear(seen, w.layer("$name.self_attn.out_proj", TEXT * TEXT, TEXT)?, TEXT))
+        let n = layer_norm(x, w.layer("$name.layer_norm2", TEXT, TEXT)?)
+        let wide = conv(n, w.layer("$name.mlp.fc1", 4 * TEXT * TEXT, 4 * TEXT)?, 4 * TEXT, act: .QuickGelu)
+        add(mut x, linear(wide, w.layer("$name.mlp.fc2", 4 * TEXT * TEXT, TEXT)?, TEXT))
+    }
+    layer_norm(x, w.layer("text.text_model.final_layer_norm", TEXT, TEXT)?)
+}
+
+/// From a meaning to a picture. The seed picks the noise that the picture is hidden in.
+pub fn Model.paint(m: Model, meaning: Tensor, on: Canvas = Canvas {}) -> Picture needs { std.tasks.Tasks } fails { Problem } {
+    on.check()?
+    let start = noise(4, on.height / 8, on.width / 8, on.seed)
+    let sigma = loudness()
+    let level = 1.0 / (sigma * sigma + 1.0).sqrt()
+    let x = start.clone()
+    for i in 0..x.data.len() { x.data[i] = start.data[i] * sigma * level }
+    let found = find_noise(m.parts, x, meaning, 999)?
+    // What is left once the noise is taken away.
+    for i in 0..x.data.len() { x.data[i] = start.data[i] * sigma - sigma * found.data[i] }
+    let color = decode(m.parts, x)?
+    let rgb = Vec.with_capacity<u8>(3 * color.h * color.w)
+    for y in 0..color.h { for x in 0..color.w { for c in 0..3 {
+        rgb.push(std.num.clamp(color.at(c, y, x) * 255.0 + 0.5, 0.0, 255.0).to_u8())
+    } } }
+    Picture { width: on.width, height: on.height, rgb }
+}
+
+/// Two convolutions with a shortcut around them. `time` shifts every channel in between.
+priv fn residual(w: Weights, name: str, x: Tensor, time: Tensor, oc: u64) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
+    let a = group_norm(x, w.layer("$name.norm1", x.c, x.c)?, act: .Silu)
+    let shift = linear(time, w.layer("$name.time_emb_proj", oc * time.c, oc)?, oc)
+    let b = conv(a, w.layer("$name.conv1", oc * x.c * 9, oc)?, oc, window: 3, shift: shift.data)
+    let c = group_norm(b, w.layer("$name.norm2", oc, oc)?, act: .Silu)
+    let last = w.layer("$name.conv2", oc * oc * 9, oc)?
+    if x.c == oc { return conv(c, last, oc, window: 3, plus: x.data) }
+    let side = linear(x, w.layer("$name.conv_shortcut", oc * x.c, oc)?, oc)
+    conv(c, last, oc, window: 3, plus: side.data)
+}
+
+/// One attention layer: `x` asks, `context` answers.
+priv fn look(w: Weights, name: str, x: Tensor, context: Tensor, tokens: u64) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
+    let c = x.c
+    let q = linear(x, w.layer("$name.to_q", c * c, c)?, c)
+    let k = linear(context, w.layer("$name.to_k", c * context.c, c)?, c)
+    let v = linear(context, w.layer("$name.to_v", c * context.c, c)?, c)
+    linear(attention(q, k, v, heads: 8, tokens: tokens), w.layer("$name.to_out.0", c * c, c)?, c)
+}
+
+/// Pixels look at each other, then at the words, then each thinks for itself.
+priv fn transformer(w: Weights, name: str, x: Tensor, words: Tensor) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
+    let c = x.c
+    let h = linear(group_norm(x, w.layer("$name.norm", c, c)?, eps: 0.000001), w.layer("$name.proj_in", c * c, c)?, c)
+    let b = "$name.transformer_blocks.0"
+    let n1 = layer_norm(h, w.layer("$b.norm1", c, c)?)
+    add(mut h, look(w, "$b.attn1", n1, n1, x.h * x.w)?)
+    let n2 = layer_norm(h, w.layer("$b.norm2", c, c)?)
+    add(mut h, look(w, "$b.attn2", n2, words, WORDS)?)
+    let n3 = layer_norm(h, w.layer("$b.norm3", c, c)?)
+    let wide = gate(linear(n3, w.layer("$b.ff.net.0.proj", 8 * c * c, 8 * c)?, 8 * c))
+    add(mut h, linear(wide, w.layer("$b.ff.net.2", 4 * c * c, c)?, c))
+    conv(h, w.layer("$name.proj_out", c * c, c)?, c, plus: x.data)
+}
+
+/// The step number as 320 waves, passed through two layers.
+priv fn step_signal(w: Weights, step: u64) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
+    let waves = Tensor.zeros(320, 1, 1)
+    for i in 0..160 {
+        let angle = step.to_f64() * std.f64.exp(-9.210340371976184 * i.to_f64() / 160.0)
+        waves.data[i] = std.f64.cos(angle).to_f32()
+        waves.data[160 + i] = std.f64.sin(angle).to_f32()
+    }
+    let a = conv(waves, w.layer("unet.time_embedding.linear_1", 320 * 1280, 1280)?, 1280, act: .Silu)
+    conv(a, w.layer("unet.time_embedding.linear_2", 1280 * 1280, 1280)?, 1280, act: .Silu)
+}
+
+/// Points out the noise in `x`, guided by the words.
+priv fn find_noise(w: Weights, x: Tensor, words: Tensor, step: u64) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
+    let t = step_signal(w, step)?
+    // Down: 320 channels at full size, 640 at half, 1280 at a quarter.
+    let s0 = conv(x, w.layer("unet.conv_in", 320 * x.c * 9, 320)?, 320, window: 3)
+    let s1 = residual(w, "unet.down_blocks.0.resnets.0", s0, t, 320)?
+    let s2 = conv(s1, w.layer("unet.down_blocks.0.downsamplers.0.conv", 320 * 320 * 9, 320)?, 320, window: 3, stride: 2)
+    let s3 = transformer(w, "unet.down_blocks.1.attentions.0", residual(w, "unet.down_blocks.1.resnets.0", s2, t, 640)?, words)?
+    let s4 = conv(s3, w.layer("unet.down_blocks.1.downsamplers.0.conv", 640 * 640 * 9, 640)?, 640, window: 3, stride: 2)
+    let s5 = transformer(w, "unet.down_blocks.2.attentions.0", residual(w, "unet.down_blocks.2.resnets.0", s4, t, 1280)?, words)?
+    // Up again, each step reminded of what the way down saw.
+    let h = residual(w, "unet.up_blocks.0.resnets.0", concat(s5, s5), t, 1280)?
+    h = transformer(w, "unet.up_blocks.0.attentions.0", h, words)?
+    h = residual(w, "unet.up_blocks.0.resnets.1", concat(h, s4), t, 1280)?
+    h = transformer(w, "unet.up_blocks.0.attentions.1", h, words)?
+    h = conv(upsample(h), w.layer("unet.up_blocks.0.upsamplers.0.conv", 1280 * 1280 * 9, 1280)?, 1280, window: 3)
+    h = residual(w, "unet.up_blocks.1.resnets.0", concat(h, s3), t, 640)?
+    h = transformer(w, "unet.up_blocks.1.attentions.0", h, words)?
+    h = residual(w, "unet.up_blocks.1.resnets.1", concat(h, s2), t, 640)?
+    h = transformer(w, "unet.up_blocks.1.attentions.1", h, words)?
+    h = conv(upsample(h), w.layer("unet.up_blocks.1.upsamplers.0.conv", 640 * 640 * 9, 640)?, 640, window: 3)
+    h = residual(w, "unet.up_blocks.2.resnets.0", concat(h, s1), t, 320)?
+    h = residual(w, "unet.up_blocks.2.resnets.1", concat(h, s0), t, 320)?
+    conv(group_norm(h, w.layer("unet.conv_norm_out", 320, 320)?, act: .Silu), w.layer("unet.conv_out", 4 * 320 * 9, 4)?, 4, window: 3)
+}
+
+/// Turns the 4 hidden channels into red, green and blue at eight times the size.
+priv fn decode(w: Weights, hidden: Tensor) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
+    let soft = hidden.clone()
+    let i: u64 = 0
+    let n = soft.data.len()
+    let three = splat(3.0)
+    while i < n {
+        store_part(tanh8(load_part(soft.data, i, n - i) / three) * three, mut soft.data, i, n - i)
+        i += 8
+    }
+    let h = conv(soft, w.layer("vae.decoder.layers.0", 64 * 4 * 9, 64)?, 64, window: 3, act: .Relu)
+    let at: u64 = 2
+    for stage in 0..4 {
+        let blocks: u64 = if stage == 3 { 1 } else { 3 }
+        for _ in 0..blocks {
+            let name = "vae.decoder.layers.$at.conv"
+            let a = conv(h, w.layer("$name.0", 64 * 64 * 9, 64)?, 64, window: 3, act: .Relu)
+            let b = conv(a, w.layer("$name.2", 64 * 64 * 9, 64)?, 64, window: 3, act: .Relu)
+            h = conv(b, w.layer("$name.4", 64 * 64 * 9, 64)?, 64, window: 3, plus: h.data, act: .Relu)
+            at += 1
+        }
+        if stage < 3 {
+            h = conv(upsample(h), w.layer("vae.decoder.layers.${at + 1}", 64 * 64 * 9, 64)?, 64, window: 3)
+            at += 2
+        }
+    }
+    conv(h, w.layer("vae.decoder.layers.18", 3 * 64 * 9, 3)?, 3, window: 3)
+}
+
+/// How loud the noise is at the only step this model takes, step 999 of 999.
+priv fn loudness() -> f32 {
+    let (from, to) = (std.f64.sqrt(0.00085), std.f64.sqrt(0.012))
+    let kept: f64 = 1.0
+    for i in 0..1000 {
+        let b = from + (to - from) * i.to_f64() / 999.0
+        kept *= 1.0 - b * b
+    }
+    std.f64.sqrt((1.0 - kept) / kept).to_f32()
+}
+
+test "the noise is as loud as the published schedule says" {
+    assert (loudness() - 14.6146).abs() < 0.001
+}

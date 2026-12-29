@@ -1,0 +1,48 @@
+namespace sanguine
+
+/// Philox 4x32-10: turns a seed and a position into random bits, without any state in between.
+@overflow(wrap)
+priv fn philox(seed: u64, position: u64) -> (u32, u32) {
+    let (c0, c1, c2, c3): (u64, u64, u64, u64) = (0, 0, position & 0xffffffff, position >> 32)
+    let (k0, k1) = (seed & 0xffffffff, seed >> 32)
+    for _ in 0..10 {
+        let a = c0 * 0xd2511f53
+        let b = c2 * 0xcd9e8d57
+        c0 = (b >> 32) ^ c1 ^ k0
+        c1 = b & 0xffffffff
+        c2 = (a >> 32) ^ c3 ^ k1
+        c3 = a & 0xffffffff
+        k0 = (k0 + 0x9e3779b9) & 0xffffffff
+        k1 = (k1 + 0xbb67ae85) & 0xffffffff
+    }
+    (c0.to_u32(), c1.to_u32())
+}
+
+/// The random number at one position: bell-shaped around 0. The same numbers, up to rounding, that
+/// PyTorch draws on an NVIDIA card for this seed, so seeds carry over from there.
+pub fn normal(seed: u64, position: u64) -> f32 {
+    let (a, b) = philox(seed, position)
+    let step: f64 = 0.00000000023283064365386963
+    let u = a.to_f64() * step + step / 2.0
+    let v = (b.to_f64() * step + step / 2.0) * 6.283185307179586
+    (std.f64.sqrt(-2.0 * std.f64.ln(u)) * std.f64.sin(v)).to_f32()
+}
+
+/// A picture's worth of noise, numbered channel by channel.
+pub fn noise(c: u64, h: u64, w: u64, seed: u64) -> Tensor {
+    let out = Tensor.zeros(c, h, w)
+    for y in 0..h { for i in 0..c { for x in 0..w {
+        out.data[(y * c + i) * w + x] = normal(seed, (i * h + y) * w + x)
+    } } }
+    out
+}
+
+test "noise matches torch.randn on an NVIDIA card for seed 0" {
+    let want: [f64; 12] = [
+        -0.92466259, -0.42534415, -2.6438457, 0.14518388, -0.12086647, -0.57972564,
+        -0.62285122, -0.32838709, -1.07454231, -0.36314407, -1.67105067, 2.26550497,
+    ]
+    let worst: f64 = 0.0
+    for i in 0..12 { worst = std.f64.max(worst, (normal(0, i).to_f64() - want[i]).abs()) }
+    assert worst < 0.000001
+}

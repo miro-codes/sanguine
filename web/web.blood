@@ -1,0 +1,18 @@
+namespace web
+
+/// The door for JavaScript: a model file and a sentence go in, red, green and blue bytes come out.
+/// Answers 0 if all went well, 1 for a problem with the model or the size, 2 for a wrong buffer.
+@export("sanguine_draw")
+pub fn sanguine_draw(file: [u8], sentence: [u8], seed: u64, width: u64, height: u64, mut rgb: [u8]) -> i32 {
+    provide { std.tasks.PoolTasks } {
+        try {
+            let model = sanguine.Model.open(file)?
+            let picture = model.draw(std.text.from_utf8_lossy(sentence), seed: seed, width: width, height: height)?
+            if picture.rgb.len() != rgb.len() { return 2 }
+            let _ = std.slice.copy_bytes(mut rgb, picture.rgb)
+            0
+        } catch {
+            sanguine.Problem { .. } => 1
+        }
+    }
+}

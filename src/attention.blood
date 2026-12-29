@@ -1,0 +1,148 @@
+namespace sanguine
+
+/// Turns sixteen columns of scores into sixteen sets of weights that each add up to 1.
+/// With `causal`, column `i` belongs to token `base + i` and may only look at tokens up to itself.
+priv fn softmax(scores: [f32], scale: f32, causal: bool, base: u64, mut out: [Lane16]) {
+    let n = out.len()
+    let column: [f32; 16] = [0.0; 16]
+    for i in 0..16 { column[i] = (base + i).to_f32() }
+    let (c0, c1) = (std.simd.f32x8.load_slice(column, 0), std.simd.f32x8.load_slice(column, 8))
+    let top0 = std.simd.f32x8.load_slice(scores, 0)
+    let top1 = std.simd.f32x8.load_slice(scores, 8)
+    let all = std.simd.boolx8.splat(true)
+    for m in 0..n {
+        let token = splat(m.to_f32())
+        let (ok0, ok1) = if causal { (token <= c0, token <= c1) } else { (all, all) }
+        let v0 = std.simd.f32x8.select(ok0, std.simd.f32x8.load_slice(scores, m * 16), top0)
+        let v1 = std.simd.f32x8.select(ok1, std.simd.f32x8.load_slice(scores, m * 16 + 8), top1)
+        top0 = std.simd.f32x8.select(v0 > top0, v0, top0)
+        top1 = std.simd.f32x8.select(v1 > top1, v1, top1)
+    }
+    let s = splat(scale)
+    let zero = splat(0.0)
+    let (sum0, sum1) = (zero, zero)
+    for m in 0..n {
+        let e0 = exp8((std.simd.f32x8.load_slice(scores, m * 16) - top0) * s)
+        let e1 = exp8((std.simd.f32x8.load_slice(scores, m * 16 + 8) - top1) * s)
+        if causal {
+            let token = splat(m.to_f32())
+            e0 = std.simd.f32x8.select(token <= c0, e0, zero)
+            e1 = std.simd.f32x8.select(token <= c1, e1, zero)
+        }
+        sum0 = sum0 + e0
+        sum1 = sum1 + e1
+        out[m] = Lane16 { lo: e0, hi: e1 }
+    }
+    let (r0, r1) = (splat(1.0) / sum0, splat(1.0) / sum1)
+    for m in 0..n {
+        let e = out[m]
+        out[m] = Lane16 { lo: e.lo * r0, hi: e.hi * r1 }
+    }
+}
+
+/// How attention runs: `attention(q, k, v, heads: 8)`.
+@derive(Copy)
+pub struct Attention {
+    pub heads: u64 = 1
+    /// How many pixels of `k` and `v` count, from the first on. 0 means all of them.
+    pub tokens: u64 = 0
+    /// Every word sees only itself and the words before it.
+    pub causal: bool = false
+}
+
+/// Every pixel (or word) of `q` looks at the pixels of `k` and mixes their `v`.
+///
+/// score(n, m) = sum over d of k[d][m] * q[d][n], per head; weights = softmax(score / sqrt(depth));
+/// output[d][n] = sum over m of v[d][m] * weight(n, m). Both sums run in index order.
+pub fn attention(q: Tensor, k: Tensor, v: Tensor, how: Attention = Attention {}) -> Tensor needs { std.tasks.Tasks } {
+    let (channels, kw) = (q.c, k.w)
+    let heads = how.heads
+    let causal = how.causal
+    let tokens = if how.tokens == 0 { k.h * k.w } else { how.tokens }
+    let (ks, vs, qs) = (k.data.view_of(), v.data.view_of(), q.data.view_of())
+    // Keys by token, values by channel: the kernel wants both as rows.
+    let keys = Vec.zeroed_u8(tokens * channels * 4)
+    std.tasks.par_for_chunks_mut(mut keys.view_of_mut(), kw * channels * 4) { y, mut part =>
+        for x in 0..part.len() / (channels * 4) {
+            for c in 0..channels {
+                std.bytes.store_u32_le_slice(mut part, (x * channels + c) * 4, ks[(y * channels + c) * kw + x].to_bits())
+            }
+        }
+    }
+    let values = Vec.zeroed_u8(tokens * channels * 4)
+    std.tasks.par_for_chunks_mut(mut values.view_of_mut(), tokens * 4 * 16) { block, mut part =>
+        for i in 0..part.len() / (tokens * 4) {
+            let c = block * 16 + i
+            for m in 0..tokens {
+                let from = ((m / kw) * channels + c) * kw + m % kw
+                std.bytes.store_u32_le_slice(mut part, (i * tokens + m) * 4, vs[from].to_bits())
+            }
+        }
+    }
+    let w = q.w
+    let depth = channels / heads
+    let scale = 1.0 / depth.to_f32().sqrt()
+    let out = Tensor.zeros(channels, q.h, w)
+    // One row of pixels per task, or one head if there is only one row.
+    let some = if q.h == 1 { 1 } else { heads }
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), some * depth * w) { i, mut part =>
+        let y = i * some / heads
+        let query = Vec.filled<Lane16>(depth, Lane16.zero())
+        let mix = Vec.filled<Lane16>(tokens, Lane16.zero())
+        let scores = Vec.filled<f32>(tokens * 16, 0.0)
+        for part_head in 0..some {
+            let head = (i * some) % heads + part_head
+            let first = head * depth
+            let to = part_head * depth
+            let x0: u64 = 0
+            while x0 < w {
+                let left = w - x0
+                for d in 0..depth {
+                    let at = (y * channels + first + d) * w + x0
+                    query[d] = Lane16 {
+                        lo: load_part(qs, at, left),
+                        hi: if left > 8 { load_part(qs, at + 8, left - 8) } else { splat(0.0) },
+                    }
+                }
+                std.slice.fill(mut scores.view_of_mut(), 0.0)
+                multiply(keys.view_of()[first * 4..], channels * 4, tokens, query, mut scores, 16)
+                softmax(scores, scale, causal, y * w + x0, mut mix)
+                let m: u64 = 0
+                while m < tokens {
+                    let n = std.num.min(KC, tokens - m)
+                    let rows = values.view_of()[(first * tokens + m) * 4..]
+                    if left >= 16 {
+                        multiply(rows, tokens * 4, depth, mix.view_of()[m..m + n], mut part[to * w + x0..], w)
+                    } else {
+                        let d: u64 = 0
+                        while d < depth {
+                            let six = std.num.min(6, depth - d)
+                            narrow(rows[d * tokens * 4..], tokens * 4, six, mix.view_of()[m..m + n], mut part[(to + d) * w + x0..], w, left)
+                            d += six
+                        }
+                    }
+                    m += n
+                }
+                x0 += 16
+            }
+        }
+    }
+    out
+}
+
+/// GEGLU: the first half of the channels, each multiplied by GELU of its partner in the second half.
+pub fn gate(x: Tensor) -> Tensor needs { std.tasks.Tasks } {
+    let out = Tensor.zeros(x.c / 2, x.h, x.w)
+    let xs = x.data.view_of()
+    let half = x.c / 2 * x.w
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), half) { y, mut part =>
+        let a = xs[2 * y * half..(2 * y + 1) * half]
+        let b = xs[(2 * y + 1) * half..(2 * y + 2) * half]
+        let i: u64 = 0
+        while i < half {
+            store_part(load_part(a, i, half - i) * gelu8(load_part(b, i, half - i)), mut part, i, half - i)
+            i += 8
+        }
+    }
+    out
+}

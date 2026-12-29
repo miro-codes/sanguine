@@ -1,0 +1,136 @@
+namespace sanguine
+
+/// Sixteen neighbouring columns of a matrix, the unit every product works on.
+@derive(Copy)
+struct Lane16 { lo: simd<f32, 8>, hi: simd<f32, 8> }
+
+/// Rows of B handled per block, so one panel plus six rows of A stay in the first-level cache.
+const KC: u64 = 288
+
+fn Lane16.zero() -> Lane16 {
+    let z = std.simd.f32x8.splat(0.0)
+    Lane16 { lo: z, hi: z }
+}
+
+@inline(always)
+priv fn at(row: [u8], p: u64) -> simd<f32, 8> {
+    std.simd.f32x8.splat(std.f32.from_bits(std.bytes.load_u32_le(row, p * 4)))
+}
+
+/// `c[6][16] += a[6][k] * b[k][16]`.
+///
+/// Every output is one sum, taken strictly in the order of `k`, and each product is rounded before
+/// it is added. No fused multiply-add: that is what keeps AVX2, SSE2, NEON and WebAssembly equal.
+/// `a` holds little-endian `f32` bytes, rows `stride` bytes apart, so weights are read in place.
+@inline(never)
+fn kernel6(a: [u8], stride: u64, b: [Lane16], mut c: [f32], cs: u64) {
+    let k = b.len()
+    let n = k * 4
+    let a0 = a[0..n]
+    let a1 = a[stride..stride + n]
+    let a2 = a[2 * stride..2 * stride + n]
+    let a3 = a[3 * stride..3 * stride + n]
+    let a4 = a[4 * stride..4 * stride + n]
+    let a5 = a[5 * stride..5 * stride + n]
+    let r00 = std.simd.f32x8.load_slice(c, 0)
+    let r01 = std.simd.f32x8.load_slice(c, 8)
+    let r10 = std.simd.f32x8.load_slice(c, cs)
+    let r11 = std.simd.f32x8.load_slice(c, cs + 8)
+    let r20 = std.simd.f32x8.load_slice(c, 2 * cs)
+    let r21 = std.simd.f32x8.load_slice(c, 2 * cs + 8)
+    let r30 = std.simd.f32x8.load_slice(c, 3 * cs)
+    let r31 = std.simd.f32x8.load_slice(c, 3 * cs + 8)
+    let r40 = std.simd.f32x8.load_slice(c, 4 * cs)
+    let r41 = std.simd.f32x8.load_slice(c, 4 * cs + 8)
+    let r50 = std.simd.f32x8.load_slice(c, 5 * cs)
+    let r51 = std.simd.f32x8.load_slice(c, 5 * cs + 8)
+    for p in 0..k {
+        let w = b[p]
+        let x0 = at(a0, p)
+        r00 = r00 + x0 * w.lo
+        r01 = r01 + x0 * w.hi
+        let x1 = at(a1, p)
+        r10 = r10 + x1 * w.lo
+        r11 = r11 + x1 * w.hi
+        let x2 = at(a2, p)
+        r20 = r20 + x2 * w.lo
+        r21 = r21 + x2 * w.hi
+        let x3 = at(a3, p)
+        r30 = r30 + x3 * w.lo
+        r31 = r31 + x3 * w.hi
+        let x4 = at(a4, p)
+        r40 = r40 + x4 * w.lo
+        r41 = r41 + x4 * w.hi
+        let x5 = at(a5, p)
+        r50 = r50 + x5 * w.lo
+        r51 = r51 + x5 * w.hi
+    }
+    std.simd.f32x8.store_slice(r00, mut c, 0)
+    std.simd.f32x8.store_slice(r01, mut c, 8)
+    std.simd.f32x8.store_slice(r10, mut c, cs)
+    std.simd.f32x8.store_slice(r11, mut c, cs + 8)
+    std.simd.f32x8.store_slice(r20, mut c, 2 * cs)
+    std.simd.f32x8.store_slice(r21, mut c, 2 * cs + 8)
+    std.simd.f32x8.store_slice(r30, mut c, 3 * cs)
+    std.simd.f32x8.store_slice(r31, mut c, 3 * cs + 8)
+    std.simd.f32x8.store_slice(r40, mut c, 4 * cs)
+    std.simd.f32x8.store_slice(r41, mut c, 4 * cs + 8)
+    std.simd.f32x8.store_slice(r50, mut c, 5 * cs)
+    std.simd.f32x8.store_slice(r51, mut c, 5 * cs + 8)
+}
+
+/// The same sum for two rows, for what is left when the rows do not divide by six.
+@inline(never)
+fn kernel2(a: [u8], stride: u64, b: [Lane16], mut c: [f32], cs: u64) {
+    let k = b.len()
+    let n = k * 4
+    let a0 = a[0..n]
+    let a1 = a[stride..stride + n]
+    let r00 = std.simd.f32x8.load_slice(c, 0)
+    let r01 = std.simd.f32x8.load_slice(c, 8)
+    let r10 = std.simd.f32x8.load_slice(c, cs)
+    let r11 = std.simd.f32x8.load_slice(c, cs + 8)
+    for p in 0..k {
+        let w = b[p]
+        let x0 = at(a0, p)
+        r00 = r00 + x0 * w.lo
+        r01 = r01 + x0 * w.hi
+        let x1 = at(a1, p)
+        r10 = r10 + x1 * w.lo
+        r11 = r11 + x1 * w.hi
+    }
+    std.simd.f32x8.store_slice(r00, mut c, 0)
+    std.simd.f32x8.store_slice(r01, mut c, 8)
+    std.simd.f32x8.store_slice(r10, mut c, cs)
+    std.simd.f32x8.store_slice(r11, mut c, cs + 8)
+}
+
+@inline(never)
+fn kernel1(a: [u8], b: [Lane16], mut c: [f32]) {
+    let k = b.len()
+    let a0 = a[0..k * 4]
+    let r0 = std.simd.f32x8.load_slice(c, 0)
+    let r1 = std.simd.f32x8.load_slice(c, 8)
+    for p in 0..k {
+        let w = b[p]
+        let x0 = at(a0, p)
+        r0 = r0 + x0 * w.lo
+        r1 = r1 + x0 * w.hi
+    }
+    std.simd.f32x8.store_slice(r0, mut c, 0)
+    std.simd.f32x8.store_slice(r1, mut c, 8)
+}
+
+/// `c[rows][16] += a[rows][k] * b[k][16]` for any number of rows.
+fn multiply(a: [u8], stride: u64, n: u64, b: [Lane16], mut c: [f32], cs: u64) {
+    let r: u64 = 0
+    while r + 6 <= n {
+        kernel6(a[r * stride..], stride, b, mut c[r * cs..], cs)
+        r += 6
+    }
+    while r + 2 <= n {
+        kernel2(a[r * stride..], stride, b, mut c[r * cs..], cs)
+        r += 2
+    }
+    if r < n { kernel1(a[r * stride..], b, mut c[r * cs..]) }
+}

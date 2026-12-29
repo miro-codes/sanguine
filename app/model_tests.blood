@@ -1,0 +1,71 @@
+namespace app
+
+// Tests on the real model. They use the one from the first start, and are skipped without it.
+
+/// Sentences and their numbers, checked with a second tokenizer that was written separately in Python.
+priv fn known() -> Vec<(str, Vec<u32>)> {
+    [
+        ("a photo of a cat", [320, 1125, 539, 320, 2368]),
+        (
+            "the dog's bone, we're here, they'll go, i'd say, don't",
+            [518, 1929, 568, 6195, 267, 649, 982, 763, 267, 889, 1342, 861, 267, 328, 1896, 1451, 267, 847, 713],
+        ),
+        (
+            "\"quoted 'single' text\" and 'tis the season",
+            [257, 27706, 568, 17005, 262, 4160, 257, 537, 713, 533, 518, 1367],
+        ),
+        (
+            "1234567 cats & 3.14159 dogs @ 50% -- $$99.99",
+            [272, 273, 274, 275, 276, 277, 278, 3989, 261, 274, 269, 272, 275, 272, 276, 280, 3255, 287, 276, 271, 260, 2432, 259, 280, 280, 269, 280, 280],
+        ),
+        (
+            "café naïve über straße Ærøskøbing żółć",
+            [15304, 1097, 35689, 563, 6522, 1516, 1894, 127, 253, 324, 42495, 81, 17483, 909, 17483, 5665, 129, 120, 8891, 40419, 31719],
+        ),
+        (
+            "日本の城 桜 с красивым небом",
+            [39121, 44353, 21575, 161, 253, 492, 162, 94, 506, 141, 479, 27152, 16370, 16912, 23669, 29503, 110, 45001, 140, 376, 22705, 22176, 140, 109, 20978, 376],
+        ),
+        ("emoji 🦊🌲 test ❤️ ok", [16327, 6040, 232, 28154, 1628, 1752, 2481]),
+        ("   leading   and\ttab   spaces   ", [3833, 537, 14724, 9006]),
+        (
+            "supercalifragilisticexpialidocious antidisestablishmentarianism",
+            [1642, 2857, 13093, 2076, 5868, 26850, 835, 639, 38466, 3120, 4262, 7726, 12658, 1585, 44351],
+        ),
+        (
+            "a_b_c foo/bar\\baz <html> {json: [1,2,3]} #hashtag ~tilde~ ^_^",
+            [320, 318, 321, 318, 322, 23435, 270, 2411, 315, 25268, 283, 18231, 285, 346, 73, 825, 281, 314, 272, 267, 273, 267, 274, 60, 348, 258, 9238, 349, 6124, 654, 349, 15995],
+        ),
+        ("", []),
+    ]
+}
+
+test "sentences become the numbers the text model was trained on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let path = std.path.join(home()?, MODEL)
+        if !std.sys.Fs.exists(path)? { std.test.skip("no model yet") }
+        let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        defer close(move file)
+        let merges = sanguine.Weights.open(file.view_of())?.raw("merges")?
+        let v = sanguine.Vocabulary.read(std.text.from_utf8_lossy(merges))?
+        for (sentence, numbers) in known() {
+            let got = v.tokens(sentence)
+            // A start mark, the words, and end marks up to the full length.
+            assert got.len() == sanguine.WORDS && got[0] == 49406
+            for i in 1..sanguine.WORDS { assert got[i] == (if i <= numbers.len() { numbers[i - 1] } else { 49407 }) }
+        }
+    }
+}
+
+@tag("slow")
+test "a whole picture has the same fingerprint as on every other computer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let path = std.path.join(home()?, MODEL)
+        if !std.sys.Fs.exists(path)? { std.test.skip("no model yet") }
+        let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        defer close(move file)
+        let model = sanguine.Model.open(file.view_of())?
+        let picture = model.draw("a red fox sitting in a snowy forest", seed: 7, width: 128, height: 64)?
+        assert picture.fingerprint() == "9fac8ea1bfa83ef0"
+    }
+}

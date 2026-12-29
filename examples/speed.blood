@@ -1,0 +1,33 @@
+namespace examples.speed
+
+priv fn filled(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n * 4)
+    for i in 0..n { v.push_u32_le(((i % 97).to_f32() * 0.01 - 0.5).to_bits()) }
+    v
+}
+
+const NO_BYTES: [u8; 0] = []
+
+/// Times convolutions of the sizes the picture model uses. Needs no model file.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let cases: [(u64, u64, u64, u64); 7] = [
+            (320, 320, 3, 64), (640, 640, 3, 32), (1280, 1280, 3, 16), (2560, 1280, 3, 16),
+            (640, 5120, 1, 32), (1280, 10240, 1, 16), (64, 64, 3, 512),
+        ]
+        for (c, channels, window, w) in cases {
+            let weight = filled(channels * c * window * window)
+            let bias = filled(channels)
+            let x = sanguine.Tensor { c, h: w, w, data: Vec.filled<f32>(c * w * w, 0.25) }
+            let best: f64 = 0.0
+            for _ in 0..4 {
+                let t0 = std.perf.now_ns()
+                let y = sanguine.conv(x, sanguine.Layer { weight, scale: NO_BYTES, bias }, channels, window: window)
+                let ns = (std.perf.now_ns() - t0).to_f64()
+                let speed = 2.0 * (channels * c * window * window * w * w).to_f64() / ns
+                if speed > best && y.data[0] == y.data[0] { best = speed }
+            }
+            std.sys.Stdio.write_out("$c -> $channels channels, window $window, ${w}x$w: ${best.round()} GFLOP/s\n")?
+        }
+    }
+}

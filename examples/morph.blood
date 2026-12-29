@@ -1,0 +1,19 @@
+namespace examples.morph
+
+/// Five pictures on the way from one sentence to another: `morph MODEL FROM TO [SEED]`.
+///
+/// The noise stays the same and only the meaning moves, so one picture turns into the other.
+pub fn main() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, sanguine.Problem } {
+    let args = std.os.args()
+    let file = std.sys.Fs.read(args[0])?
+    let model = sanguine.Model.open(file)?
+    let seed: u64 = if args.len() > 3 { args[3].parse_u64() ?? 1 } else { 1 }
+    provide { std.tasks.PoolTasks } {
+        let (from, to) = (model.read(args[1])?, model.read(args[2])?)
+        for i in 0..5 {
+            let meaning = sanguine.blend(from, to, i.to_f32() / 4.0)
+            let picture = model.paint(meaning, seed: seed)?
+            std.sys.Fs.write("morph-$i.png", picture.png("${args[1]} -> ${args[2]}, step $i of 4"))?
+        }
+    }
+}

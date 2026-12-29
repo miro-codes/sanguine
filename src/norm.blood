@@ -1,0 +1,129 @@
+namespace sanguine
+
+// Sums over many numbers run in eight fixed lanes by position, then lane by lane in order, then
+// row by row in order. The grouping never depends on the processor or on how many threads there are.
+
+priv fn sum8(xs: [f32]) -> f32 {
+    let acc = splat(0.0)
+    let i: u64 = 0
+    while i < xs.len() {
+        acc = acc + load_part(xs, i, xs.len() - i)
+        i += 8
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
+priv fn spread8(xs: [f32], mean: f32) -> f32 {
+    let acc = splat(0.0)
+    let m = splat(mean)
+    let i: u64 = 0
+    while i < xs.len() {
+        let left = xs.len() - i
+        // Lanes past the end hold the mean, so they add nothing.
+        let v = load_part(xs, i, left) - m
+        if left < 8 {
+            let t = std.simd.f32x8.to_array(v)
+            for j in left..8 { t[j] = 0.0 }
+            v = std.simd.f32x8.from_array(t)
+        }
+        acc = acc + v * v
+        i += 8
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
+/// Adds up one number per row and group into one number per group.
+priv fn total(parts: [f32], groups: u64, count: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(groups)
+    for g in 0..groups {
+        let sum: f64 = 0.0
+        let at = g
+        while at < parts.len() {
+            sum += parts[at].to_f64()
+            at += groups
+        }
+        out.push((sum / count.to_f64()).to_f32())
+    }
+    out
+}
+
+const GROUPS: u64 = 32
+
+/// How `group_norm` runs. `eps` keeps it from dividing by zero.
+@derive(Copy)
+pub struct Norm { pub eps: f32 = 0.00001, pub act: Act = .Keep }
+
+/// Brings each of 32 channel groups to mean 0 and spread 1, scales and shifts every channel, then
+/// applies the activation.
+pub fn group_norm(x: Tensor, layer: Layer, how: Norm = Norm {}) -> Tensor needs { std.tasks.Tasks } {
+    let xs = x.data.view_of()
+    let row = x.c * x.w
+    let group = row / GROUPS
+    let count = group * x.h
+    let parts = Vec.filled<f32>(x.h * GROUPS, 0.0)
+    std.tasks.par_for_chunks_mut(mut parts.view_of_mut(), GROUPS) { y, mut part =>
+        for g in 0..GROUPS {
+            let at = y * row + g * group
+            part[g] = sum8(xs[at..at + group])
+        }
+    }
+    let mean = total(parts, GROUPS, count)
+    std.tasks.par_for_chunks_mut(mut parts.view_of_mut(), GROUPS) { y, mut part =>
+        for g in 0..GROUPS {
+            let at = y * row + g * group
+            part[g] = spread8(xs[at..at + group], mean[g])
+        }
+    }
+    let spread = total(parts, GROUPS, count)
+    let out = Tensor.zeros(x.c, x.h, x.w)
+    let per = x.c / GROUPS
+    let w = x.w
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), row) { y, mut part =>
+        for c in 0..part.len() / w {
+            let g = c / per
+            let scale = splat(number(layer.weight, c) / (spread[g] + how.eps).sqrt())
+            let shift = splat(number(layer.bias, c))
+            let m = splat(mean[g])
+            let from = xs[y * row + c * w..y * row + c * w + w]
+            let i: u64 = 0
+            while i < w {
+                let v = (load_part(from, i, w - i) - m) * scale + shift
+                store_part(v, mut part, c * w + i, w - i)
+                i += 8
+            }
+        }
+        activate(mut part, how.act)
+    }
+    out
+}
+
+/// The same per pixel, over all its channels.
+pub fn layer_norm(x: Tensor, layer: Layer) -> Tensor needs { std.tasks.Tasks } {
+    let out = Tensor.zeros(x.c, x.h, x.w)
+    let xs = x.data.view_of()
+    let (channels, w) = (x.c, x.w)
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), channels * w) { y, mut part =>
+        let from = xs[y * channels * w..(y + 1) * channels * w]
+        let n = splat(channels.to_f32())
+        let x0: u64 = 0
+        while x0 < w {
+            let left = w - x0
+            let sum = splat(0.0)
+            for c in 0..channels { sum = sum + load_part(from, c * w + x0, left) }
+            let mean = sum / n
+            let acc = splat(0.0)
+            for c in 0..channels {
+                let d = load_part(from, c * w + x0, left) - mean
+                acc = acc + d * d
+            }
+            let scale = splat(1.0) / std.simd.f32x8.sqrt(acc / n + splat(0.00001))
+            for c in 0..channels {
+                let v = (load_part(from, c * w + x0, left) - mean) * scale
+                v = v * splat(number(layer.weight, c)) + splat(number(layer.bias, c))
+                store_part(v, mut part, c * w + x0, left)
+            }
+            x0 += 8
+        }
+    }
+    out
+}

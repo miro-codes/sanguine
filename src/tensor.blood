@@ -1,0 +1,145 @@
+namespace sanguine
+
+/// A picture-shaped block of numbers: `c` channels of `h` rows of `w` columns.
+///
+/// Rows come first: `data[(y * c + channel) * w + x]`. One row of all channels is one run of memory,
+/// so threads can each own whole rows. A sentence is a picture with one row, one column per word.
+pub struct Tensor {
+    pub c: u64
+    pub h: u64
+    pub w: u64
+    pub data: Vec<f32>
+}
+
+/// One layer's weights, borrowed from the model file.
+///
+/// `weight` holds little-endian `f32`. If `scale` is not empty, it holds one signed byte per weight
+/// instead, and every run of 288 weights in a row shares one factor: weight = byte * factor.
+/// An empty `bias` means the layer has none.
+@derive(Copy)
+pub struct Layer {
+    pub weight: [u8]
+    pub scale: [u8]
+    pub bias: [u8]
+}
+
+/// A tensor full of zeros.
+pub fn Tensor.zeros(c: u64, h: u64, w: u64) -> Tensor {
+    Tensor { c, h, w, data: Vec.filled<f32>(c * h * w, 0.0) }
+}
+
+/// The number of one channel at one pixel.
+pub fn Tensor.at(t: Tensor, c: u64, y: u64, x: u64) -> f32 { t.data[(y * t.c + c) * t.w + x] }
+
+/// The `i`th little-endian `f32` in `bytes`.
+@inline(always)
+pub fn number(bytes: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) }
+
+/// Eight numbers from `xs[at..]`, with zeros where fewer than eight are left.
+@inline(always)
+fn load_part(xs: [f32], at: u64, n: u64) -> simd<f32, 8> {
+    if n >= 8 { return std.simd.f32x8.load_slice(xs, at) }
+    let t: [f32; 8] = [0.0; 8]
+    for i in 0..n { t[i] = xs[at + i] }
+    std.simd.f32x8.from_array(t)
+}
+
+@inline(always)
+fn store_part(v: simd<f32, 8>, mut xs: [f32], at: u64, n: u64) {
+    if n >= 8 {
+        std.simd.f32x8.store_slice(v, mut xs, at)
+        return
+    }
+    let t = std.simd.f32x8.to_array(v)
+    for i in 0..n { xs[at + i] = t[i] }
+}
+
+/// What happens to every number at the end of a layer. `Keep` leaves it as it is.
+@derive(Copy)
+pub enum Act { Keep, Relu, Silu, QuickGelu }
+
+@inline(always)
+priv fn relu8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0)
+    std.simd.f32x8.select(v > zero, v, zero)
+}
+
+/// Replaces every number of `xs` by the activation's answer.
+fn activate(mut xs: [f32], act: Act) {
+    let n = xs.len()
+    let i: u64 = 0
+    match act {
+        .Keep => (),
+        .Relu => {
+            while i < n {
+                store_part(relu8(load_part(xs, i, n - i)), mut xs, i, n - i)
+                i += 8
+            }
+        },
+        .Silu => {
+            while i < n {
+                store_part(silu8(load_part(xs, i, n - i)), mut xs, i, n - i)
+                i += 8
+            }
+        },
+        .QuickGelu => {
+            while i < n {
+                store_part(quick_gelu8(load_part(xs, i, n - i)), mut xs, i, n - i)
+                i += 8
+            }
+        },
+    }
+}
+
+/// `a += b`, number by number.
+fn add_into(mut a: [f32], b: [f32]) {
+    let n = a.len()
+    let i: u64 = 0
+    while i < n {
+        store_part(load_part(a, i, n - i) + load_part(b, i, n - i), mut a, i, n - i)
+        i += 8
+    }
+}
+
+/// `a += b` for two tensors of the same shape.
+pub fn add(mut a: Tensor, b: Tensor) needs { std.tasks.Tasks } {
+    let row = a.c * a.w
+    let bs = b.data.view_of()
+    std.tasks.par_for_chunks_mut(mut a.data.view_of_mut(), row) { y, mut part =>
+        add_into(mut part, bs[y * row..y * row + part.len()])
+    }
+}
+
+/// Halfway between `a` and `b` for `t` = 0.5, all `a` for 0, all `b` for 1.
+pub fn blend(a: Tensor, b: Tensor, t: f32) -> Tensor {
+    let out = a.clone()
+    for i in 0..out.data.len() { out.data[i] = a.data[i] * (1.0 - t) + b.data[i] * t }
+    out
+}
+
+/// Twice as wide and high, each number repeated four times.
+pub fn upsample(x: Tensor) -> Tensor needs { std.tasks.Tasks } {
+    let out = Tensor.zeros(x.c, x.h * 2, x.w * 2)
+    let xs = x.data.view_of()
+    let (c, w) = (x.c, x.w)
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), c * w * 2) { y, mut part =>
+        let src = xs[(y / 2) * c * w..(y / 2 + 1) * c * w]
+        for i in 0..src.len() {
+            part[2 * i] = src[i]
+            part[2 * i + 1] = src[i]
+        }
+    }
+    out
+}
+
+/// Two tensors stacked: first the channels of `a`, then those of `b`.
+pub fn concat(a: Tensor, b: Tensor) -> Tensor needs { std.tasks.Tasks } {
+    let out = Tensor.zeros(a.c + b.c, a.h, a.w)
+    let (ra, rb) = (a.c * a.w, b.c * b.w)
+    let (xa, xb) = (a.data.view_of(), b.data.view_of())
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), ra + rb) { y, mut part =>
+        let _ = std.slice.copy_from(mut part[0..ra], xa[y * ra..(y + 1) * ra])
+        let _ = std.slice.copy_from(mut part[ra..], xb[y * rb..(y + 1) * rb])
+    }
+    out
+}

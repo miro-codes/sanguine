@@ -1,0 +1,9 @@
+.blood/
+/sanguine
+/sanguine.exe
+*.wasm
+/model/
+*.sanguine
+*.safetensors
+*.exe
+*.pdb

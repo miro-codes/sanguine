@@ -1,0 +1,232 @@
+<p align="center">
+  <img src="assets/banner.webp" width="100%" alt="Sanguine. Pictures from words. Written from scratch in Blood.">
+</p>
+
+<p align="center">
+  <a href="https://github.com/miro-helmke/sanguine/actions/workflows/ci.yml"><img src="https://github.com/miro-helmke/sanguine/actions/workflows/ci.yml/badge.svg?branch=main" alt="Tests"></a>
+  <a href="https://github.com/miro-helmke/sanguine/releases/latest"><img src="https://img.shields.io/github/v/release/miro-helmke/sanguine?color=C8412E&label=release" alt="Latest release"></a>
+  <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/Blood-0.0.26-8E2519" alt="Written in Blood 0.0.26"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2B1A16" alt="MIT license"></a>
+</p>
+
+**Type a sentence, get a picture.** On your own computer: no account, no cloud, no graphics card, no Python.
+
+Sanguine is a small framework for making pictures from text, written from scratch in
+[Blood](https://blood-lang.org). There is no PyTorch underneath, no CUDA and no maths library. Every step from
+your words to the finished picture is in 1,700 lines of Blood that you can read in an evening.
+
+And it is exact. **The same line gives the same picture, down to the last bit**, on every computer it runs on.
+
+<table>
+  <tr>
+    <td width="33%"><img src="gallery/a-red-fox-in-the-snow-7.png" alt="A red fox sitting in the snow between trees"><br><sub>a red fox in the snow</sub></td>
+    <td width="33%"><img src="gallery/a-lighthouse-on-a-cliff-in-a-thunderstorm-oil-painting-3.png" alt="A lighthouse on a cliff, lightning over a dark sea"><br><sub>a lighthouse on a cliff in a thunderstorm, oil painting</sub></td>
+    <td width="33%"><img src="gallery/a-closeup-picture-of-an-old-man-standing-in-the-rain-42.png" alt="Portrait of an old man under a black umbrella in the rain"><br><sub>a close-up picture of an old man standing in the rain</sub></td>
+  </tr>
+  <tr>
+    <td><img src="gallery/a-cozy-wooden-cabin-by-a-mountain-lake-at-night-stars-warm-5.png" alt="A lit cabin by a mountain lake under a starry sky"><br><sub>a cozy wooden cabin by a mountain lake at night, stars, warm light in the windows</sub></td>
+    <td><img src="gallery/a-hummingbird-drinking-from-a-red-flower-macro-photo-4.png" alt="A green hummingbird in front of a red flower"><br><sub>a hummingbird drinking from a red flower, macro photo</sub></td>
+    <td><img src="gallery/a-futuristic-city-street-at-night-in-the-rain-neon-signs-8.png" alt="A wet city street at night, lit by neon signs"><br><sub>a futuristic city street at night in the rain, neon signs, reflections</sub></td>
+  </tr>
+</table>
+
+<p align="center"><sub>All drawn by Sanguine, and so is the landscape at the top. <a href="gallery">More pictures</a></sub></p>
+
+## Get started
+
+### 1. Install it
+
+**Linux, or a Mac with an Apple chip.** Open a terminal, paste this line and press Enter:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/miro-helmke/sanguine/main/install.sh | sh
+```
+
+**Windows 10 or 11.** Open PowerShell, paste this line and press Enter:
+
+```powershell
+irm https://raw.githubusercontent.com/miro-helmke/sanguine/main/install.ps1 | iex
+```
+
+You would rather not paste lines into a terminal? Take the file for your computer from the
+[releases](https://github.com/miro-helmke/sanguine/releases/latest), unpack it and start `sanguine`.
+
+### 2. Draw something
+
+```bash
+sanguine a red fox in the snow
+```
+
+The picture lands in the folder you are in. Or type just `sanguine`: it asks what you want to see, draws it, shows
+it to you, and asks again.
+
+**The first start takes a few minutes.** Sanguine then fetches its picture model from Hugging Face (1.77 GB) and
+shrinks it to 452 MB. This happens once. From then on it needs no internet, and nothing you type leaves your computer.
+
+<details>
+<summary><b>What does my computer need?</b></summary>
+
+- 64-bit Linux (Intel, AMD or ARM), macOS 15 or newer on an Apple chip, or Windows 10 or 11 (Intel or AMD)
+- 2.3 GB of free disk space for the first start, half a gigabyte afterwards
+- 1 GB of free memory
+- No graphics card. A 512x512 picture takes about 7 seconds on four cores of an AMD server processor.
+
+</details>
+
+<details>
+<summary><b>How do I get rid of it again?</b></summary>
+
+Delete the program and the model. That is all there is.
+
+| | Program | Model |
+|---|---|---|
+| Linux | `~/.local/bin/sanguine` | `~/.cache/sanguine` |
+| macOS | `~/.local/bin/sanguine` | `~/Library/Caches/sanguine` |
+| Windows | `%LOCALAPPDATA%\Programs\Sanguine` | `%LOCALAPPDATA%\sanguine` |
+
+</details>
+
+## Everyday use
+
+| You want | You type |
+|---|---|
+| a picture | `sanguine a red fox in the snow` |
+| four versions to choose from | `sanguine a red fox in the snow -n 4` |
+| one certain version again | `sanguine a red fox in the snow --seed 7` |
+| a wide or a tall picture | `sanguine a red fox in the snow --size 768x512` |
+| a file name of your own | `sanguine a red fox in the snow --out fox.png` |
+| to see it right away | `sanguine a red fox in the snow --open` |
+| a whole list, one sentence per line | `cat sentences.txt \| sanguine` |
+| to be asked | `sanguine` |
+| everything else | `sanguine --help` |
+
+**Good sentences** are in English and say what is in the picture, where it is, and what it should look like:
+*a lighthouse on a cliff in a thunderstorm, oil painting*. Words such as *macro photo*, *watercolor*, *cinematic* or
+*red chalk drawing* change the whole style. If the first picture is not it, `-n 4` often has a better one.
+
+**Put the sentence in quotes** if it contains commas, apostrophes or other signs, because terminals read some of them as
+commands: `sanguine "a lighthouse on a cliff, oil painting"`. When Sanguine asks you, no quotes are needed.
+
+## One line, one picture
+
+After every picture, Sanguine prints two things:
+
+```
+a-red-fox-in-the-snow-7.png  (7.7 s)
+  recipe       sanguine1 seed=7 512x512 a red fox in the snow
+  fingerprint  fde12099cf7ee8ae
+```
+
+The **recipe** is the whole picture in one line of text. Send it to a friend, and they get your picture. Not a similar
+one: the same one, every pixel of it. They start `sanguine` and paste the line, or type it in quotes:
+
+```bash
+sanguine "sanguine1 seed=7 512x512 a red fox in the snow"
+```
+
+The **fingerprint** is short enough to compare over the phone. If it is the same, so is the picture.
+
+The recipe is also inside every PNG file that Sanguine writes. So a picture can be checked at any time, on any
+computer: Sanguine reads the recipe, draws the picture again and compares every single pixel.
+
+```console
+$ sanguine --check gallery
+gallery/a-closeup-picture-of-an-old-man-standing-in-the-rain-42.png  same, to the last bit
+gallery/a-red-fox-in-the-snow-7.png  same, to the last bit
+...
+```
+
+That is unusual. Computers round the result of every calculation, and image generators do billions of them, spread
+over many cores in whatever order is fastest. So the same seed usually gives a slightly different picture on another
+graphics card. Sanguine does every sum in one fixed order instead. The
+[tests](https://github.com/miro-helmke/sanguine/actions/workflows/ci.yml) redraw the gallery on six kinds of
+computers for every change, and a single wrong pixel stops them.
+
+## Use it in your own program
+
+Sanguine is a library first, and the program is a thin layer on top. Add it to a Blood project:
+
+```bash
+blood pkg add github:miro-helmke/sanguine@v0.1.0
+```
+
+From a sentence to a picture takes three calls:
+
+```blood
+namespace myapp
+
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, sanguine.Problem } {
+    let file = std.sys.Fs.read("sdxs-512.sanguine")?
+    let model = sanguine.Model.open(file)?
+    provide { std.tasks.PoolTasks } {
+        let picture = model.draw("a red fox in the snow", seed: 7)?
+        std.sys.Fs.write("fox.png", picture.png("drawn with Sanguine"))?
+    }
+}
+```
+
+The library asks for no permissions. It cannot open a file or a connection, and the Blood compiler guarantees that.
+It takes bytes and gives back a picture. The rest is up to you.
+
+You can also stop halfway: `read` turns a sentence into its meaning, and `paint` turns a meaning into a picture.
+Blend two meanings, and one picture turns into the other ([examples/morph.blood](examples/morph.blood)):
+
+<img src="assets/morph.webp" width="100%" alt="Five pictures: a red fox in the snow turns step by step into a white owl in the snow">
+
+**[The library, function by function](docs/library.md)**, with its building blocks for your own models, and how to use
+Sanguine from **JavaScript** through WebAssembly.
+
+## How it works
+
+| | Step | What happens | Where |
+|---|---|---|---|
+| 1 | Words | The sentence is cut into up to 75 pieces, and every piece gets a number. | [words.blood](src/words.blood) |
+| 2 | Meaning | A text model reads them all together and answers with 59,136 numbers that say what they mean. | [sdxs.blood](src/sdxs.blood) |
+| 3 | Noise | The seed picks one of 2<sup>64</sup> patterns of random noise. | [noise.blood](src/noise.blood) |
+| 4 | Picture | A second model looks at the noise, keeps the meaning in mind, and removes everything that does not belong into the picture. In one step. | [sdxs.blood](src/sdxs.blood) |
+| 5 | Color | A small third model turns the result into red, green and blue. | [sdxs.blood](src/sdxs.blood) |
+| 6 | File | The picture goes into a PNG, together with its recipe. | [picture.blood](src/picture.blood) |
+
+All three models are made of the same few parts: [convolution](src/conv.blood), [attention](src/attention.blood) and
+[normalization](src/norm.blood). [How it works](docs/how-it-works.md) explains them, how they got fast, and how they
+stay exact.
+
+## What it cannot do
+
+- **Hands, legs and letters** often go wrong. The model is small and draws in a single step.
+- **It understands English.** Other languages give a picture, but rarely the one you meant.
+- **512x512 is its home.** Larger pictures work well for landscapes, but tend to show a person or an animal twice.
+- **It runs on the processor only.** A good graphics card with other software is faster.
+- **It has no filter.** The model learned from pictures on the internet. Look at what it drew before you pass it on.
+- **It draws with one model** so far. The building blocks are there for more.
+
+## Build it yourself
+
+You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and Clang 16 or newer.
+
+```bash
+git clone https://github.com/miro-helmke/sanguine
+cd sanguine
+blood build app.main -o sanguine
+blood test --release
+```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the one rule that everything here follows, and what to run before a pull
+request.
+
+## Credits and licenses
+
+**Sanguine** itself is free to use, change and pass on under the [MIT license](LICENSE).
+
+**The picture model is not part of this repository.** Everybody fetches the original from its authors, and it has a
+license of its own. It is [SDXS-512-DreamShaper](https://huggingface.co/IDKiro/sdxs-512-dreamshaper) by Yuda Song, Zehao
+Sun and Xuanwu Yin ([paper](https://arxiv.org/abs/2403.16627)), under OpenRAIL++
+([full text](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/LICENSE.md)). The authors claim no
+rights in the pictures you make, but the license rules out some uses, such as harassing people or spreading false
+information to harm them. The model builds on [DreamShaper](https://huggingface.co/Lykon/dreamshaper-8) by Lykon, on
+[TAESD](https://github.com/madebyollin/taesd) by Ollin Boer Bohan and on [CLIP](https://github.com/openai/CLIP) by
+OpenAI. Thank you all.
+
+**The name.** *Sanguine* means blood-red, and it is the name of the red chalk that Leonardo da Vinci drew with.
+The [logo and colors](docs/brand.md) follow from there. Sanguine is an independent project and not affiliated with the
+makers of Blood.

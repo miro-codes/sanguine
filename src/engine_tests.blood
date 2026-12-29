@@ -1,0 +1,221 @@
+namespace sanguine
+
+// Each layer is defined by the plainest loop there is. The fast version has to match it bit for bit,
+// not just closely: that is the promise the whole program rests on.
+
+/// Repeatable test numbers between -1 and 1.
+priv fn numbers(n: u64, seed: u32) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    let s = seed
+    for _ in 0..n {
+        s ^= s << 13
+        s ^= s >> 17
+        s ^= s << 5
+        v.push((s >> 8).to_f32() * 0.00000011920929 - 1.0)
+    }
+    v
+}
+
+priv fn as_bytes(xs: [f32]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(xs.len() * 4)
+    for x in xs { v.push_u32_le(x.to_bits()) }
+    v
+}
+
+priv fn picture(c: u64, h: u64, w: u64, seed: u32) -> Tensor {
+    Tensor { c, h, w, data: numbers(c * h * w, seed) }
+}
+
+const NO_BYTES: [u8; 0] = []
+
+/// How many numbers differ in at least one bit.
+priv fn differing(a: Tensor, b: Tensor) -> u64 {
+    if a.c != b.c || a.h != b.h || a.w != b.w { return a.data.len() + 1 }
+    let n: u64 = 0
+    for i in 0..a.data.len() { if a.data[i].to_bits() != b.data[i].to_bits() { n += 1 } }
+    n
+}
+
+priv fn spec_conv(x: Tensor, weight: [f32], bias: [f32], shift: [f32], skip: [f32], oc: u64, size: u64, stride: u64) -> Tensor {
+    let out = Tensor.zeros(oc, x.h / stride, x.w / stride)
+    let pad = size / 2
+    for o in 0..oc { for y in 0..out.h { for i in 0..out.w {
+        let sum: f32 = 0.0
+        if bias.len() > 0 { sum = bias[o] }
+        if shift.len() > 0 { sum += shift[o] }
+        for c in 0..x.c { for ky in 0..size { for kx in 0..size {
+            let (yy, xx) = (y * stride + ky, i * stride + kx)
+            let v: f32 = 0.0
+            if yy >= pad && yy - pad < x.h && xx >= pad && xx - pad < x.w { v = x.at(c, yy - pad, xx - pad) }
+            let product = weight[(((o * x.c + c) * size) + ky) * size + kx] * v
+            sum += product
+        } } }
+        let at = (y * oc + o) * out.w + i
+        if skip.len() > 0 { sum += skip[at] }
+        out.data[at] = sum
+    } } }
+    out
+}
+
+test "convolution equals its definition to the last bit" {
+    provide { std.tasks.PoolTasks } {
+        let bad: u64 = 0
+        let shapes: [(u64, u64, u64); 4] = [(35, 32, 13), (5, 20, 7), (40, 6, 1), (3, 48, 64)]
+        let windows: [(u64, u64); 3] = [(3, 1), (1, 1), (3, 2)]
+        for (c, w, oc) in shapes {
+            for (size, stride) in windows {
+                let x = picture(c, 6, w, 88675123)
+                let weight = numbers(oc * c * size * size, 2463534242)
+                let bias = numbers(oc, 521288629)
+                let shift = numbers(oc, 362436069)
+                let skip = numbers(oc * (6 / stride) * (w / stride), 5783321)
+                let (wb, bb) = (as_bytes(weight), as_bytes(bias))
+                let layer = Layer { weight: wb, scale: NO_BYTES, bias: bb }
+                let fast = conv(x, layer, oc, window: size, stride: stride, shift: shift, plus: skip)
+                bad += differing(fast, spec_conv(x, weight, bias, shift, skip, oc, size, stride))
+                let bare = Layer { weight: wb, scale: NO_BYTES, bias: NO_BYTES }
+                let plain = conv(x, bare, oc, window: size, stride: stride)
+                bad += differing(plain, spec_conv(x, weight, NONE, NONE, NONE, oc, size, stride))
+            }
+        }
+        assert bad == 0
+    }
+}
+
+test "weights of one byte give the same numbers as the same weights written out" {
+    provide { std.tasks.PoolTasks } {
+        let bad: u64 = 0
+        let shapes: [(u64, u64, u64, u64, u64); 4] = [(35, 6, 32, 13, 3), (300, 1, 80, 200, 1), (5, 4, 150, 7, 3), (600, 2, 6, 5, 1)]
+        for (c, h, w, oc, size) in shapes {
+            let x = picture(c, h, w, 88675123)
+            let k = c * size * size
+            let runs = (k + KC - 1) / KC
+            let factors = numbers(oc * runs, 362436069)
+            let raw = numbers(oc * k, 2463534242)
+            let small = Vec.with_capacity<u8>(oc * k)
+            let full = Vec.with_capacity<f32>(oc * k)
+            for o in 0..oc { for i in 0..k {
+                let q = (raw[o * k + i] * 127.0).to_i8()
+                small.push(q.to_u8())
+                full.push(q.to_f32() * factors[o * runs + i / KC])
+            } }
+            let bias = numbers(oc, 521288629)
+            let (fb, bb) = (as_bytes(factors), as_bytes(bias))
+            let fast = conv(x, Layer { weight: small, scale: fb, bias: bb }, oc, window: size)
+            bad += differing(fast, spec_conv(x, full, bias, NONE, NONE, oc, size, 1))
+        }
+        assert bad == 0
+    }
+}
+
+priv fn spec_attention(q: Tensor, k: Tensor, v: Tensor, heads: u64, tokens: u64, causal: bool) -> Tensor {
+    let out = Tensor.zeros(q.c, q.h, q.w)
+    let depth = q.c / heads
+    let scale = 1.0 / depth.to_f32().sqrt()
+    for head in 0..heads { for y in 0..q.h { for x in 0..q.w {
+        let me = y * q.w + x
+        let seen = if causal { std.num.min(tokens, me + 1) } else { tokens }
+        let score = Vec.with_capacity<f32>(seen)
+        for m in 0..seen {
+            let sum: f32 = 0.0
+            for d in 0..depth { sum += k.at(head * depth + d, m / k.w, m % k.w) * q.at(head * depth + d, y, x) }
+            score.push(sum)
+        }
+        let top = score[0]
+        for s in score { if s > top { top = s } }
+        let sum: f32 = 0.0
+        for m in 0..seen {
+            score[m] = exp1((score[m] - top) * scale)
+            sum += score[m]
+        }
+        let r = 1.0 / sum
+        for d in 0..depth {
+            let c = head * depth + d
+            let mix: f32 = 0.0
+            for m in 0..seen { mix += v.at(c, m / v.w, m % v.w) * (score[m] * r) }
+            out.data[(y * q.c + c) * q.w + x] = mix
+        }
+    } } }
+    out
+}
+
+test "attention equals its definition to the last bit" {
+    provide { std.tasks.PoolTasks } {
+        // Within a picture, narrow and wide, more tokens than one kernel block.
+        let q = picture(16, 20, 32, 88675123)
+        let (k, v) = (picture(16, 20, 32, 521288629), picture(16, 20, 32, 362436069))
+        assert differing(attention(q, k, v, heads: 2, tokens: 640, causal: false), spec_attention(q, k, v, 2, 640, false)) == 0
+        let q2 = picture(24, 3, 10, 5783321)
+        let (k2, v2) = (picture(24, 5, 16, 6615241), picture(24, 5, 16, 123456789))
+        assert differing(attention(q2, k2, v2, heads: 3, tokens: 77, causal: false), spec_attention(q2, k2, v2, 3, 77, false)) == 0
+        // A sentence: one row, shared out by heads.
+        let q4 = picture(24, 1, 80, 5783321)
+        let (k4, v4) = (picture(24, 1, 80, 6615241), picture(24, 1, 80, 123456789))
+        assert differing(attention(q4, k4, v4, heads: 3, tokens: 77, causal: false), spec_attention(q4, k4, v4, 3, 77, false)) == 0
+        // Words that only look back. Tokens past the 77th are padding, so compare the first 77.
+        let (q3, k3, v3) = (picture(24, 5, 16, 5783321), picture(24, 5, 16, 6615241), picture(24, 5, 16, 123456789))
+        let (fast, slow) = (attention(q3, k3, v3, heads: 3, tokens: 77, causal: true), spec_attention(q3, k3, v3, 3, 77, true))
+        let bad: u64 = 0
+        for m in 0..77 { for c in 0..24 {
+            if fast.at(c, m / 16, m % 16).to_bits() != slow.at(c, m / 16, m % 16).to_bits() { bad += 1 }
+        } }
+        assert bad == 0
+    }
+}
+
+test "normalisation gives mean 0 and spread 1" {
+    provide { std.tasks.PoolTasks } {
+        let x = picture(64, 6, 20, 88675123)
+        let ones = Vec.filled<f32>(64, 1.0)
+        let zeros = Vec.filled<f32>(64, 0.0)
+        let (wb, bb) = (as_bytes(ones), as_bytes(zeros))
+        let layer = Layer { weight: wb, scale: NO_BYTES, bias: bb }
+        let g = group_norm(x, layer)
+        let l = layer_norm(x, layer)
+        let worst: f64 = 0.0
+        for group in 0..32 {
+            let (sum, square): (f64, f64) = (0.0, 0.0)
+            for c in 0..2 { for y in 0..6 { for i in 0..20 {
+                let v = g.at(group * 2 + c, y, i).to_f64()
+                sum += v
+                square += v * v
+            } } }
+            worst = std.f64.max(worst, std.f64.max((sum / 240.0).abs(), (square / 240.0 - 1.0).abs()))
+        }
+        for y in 0..6 { for i in 0..20 {
+            let (sum, square): (f64, f64) = (0.0, 0.0)
+            for c in 0..64 {
+                let v = l.at(c, y, i).to_f64()
+                sum += v
+                square += v * v
+            }
+            worst = std.f64.max(worst, std.f64.max((sum / 64.0).abs(), (square / 64.0 - 1.0).abs()))
+        } }
+        assert worst < 0.0001
+    }
+}
+
+test "upsampling, stacking, gating and adding put numbers where they belong" {
+    provide { std.tasks.PoolTasks } {
+        let (a, b) = (picture(6, 4, 10, 88675123), picture(3, 4, 10, 521288629))
+        let up = upsample(a)
+        let both = concat(a, b)
+        let gated = gate(a)
+        let bad: u64 = 0
+        for c in 0..6 { for y in 0..8 { for x in 0..20 {
+            if up.at(c, y, x) != a.at(c, y / 2, x / 2) { bad += 1 }
+        } } }
+        for c in 0..9 { for y in 0..4 { for x in 0..10 {
+            let want = if c < 6 { a.at(c, y, x) } else { b.at(c - 6, y, x) }
+            if both.at(c, y, x) != want { bad += 1 }
+        } } }
+        for c in 0..3 { for y in 0..4 { for x in 0..10 {
+            let want = a.at(c, y, x) * std.simd.f32x8.lane(gelu8(splat(a.at(c + 3, y, x))), 0)
+            if gated.at(c, y, x) != want { bad += 1 }
+        } } }
+        let sum = a.clone()
+        add(mut sum, a)
+        for i in 0..sum.data.len() { if sum.data[i] != a.data[i] * 2.0 { bad += 1 } }
+        assert bad == 0
+    }
+}

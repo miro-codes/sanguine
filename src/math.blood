@@ -1,0 +1,115 @@
+namespace sanguine
+
+// Everything here is built from + - * / and bit patterns only. IEEE 754 fixes the result of each of
+// those to the last bit, so the same input gives the same output on every processor and in a browser.
+
+@inline(always)
+priv fn float_of_bits(v: simd<u32, 8>) -> simd<f32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut t, 0)
+    std.simd.f32x8.load(t, 0)
+}
+
+@inline(always)
+priv fn bits_of_float(v: simd<f32, 8>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v, mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+@inline(always)
+fn splat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// e^x for eight numbers. Good to about one unit in the last place inside [-87, 88], clamped outside.
+@inline(always)
+@overflow(wrap)
+fn exp8(x0: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.clamp(x0, -87.0, 88.0)
+    // Adding 1.5 * 2^23 rounds to a whole number and leaves it in the low bits.
+    let magic = splat(12582912.0)
+    let z = x * splat(1.44269504) + magic
+    let n = z - magic
+    let r = x - n * splat(0.693359375)
+    r = r - n * splat(-0.000212194440)
+    let p = splat(0.00019875691500)
+    p = p * r + splat(0.0013981999507)
+    p = p * r + splat(0.0083334519073)
+    p = p * r + splat(0.041665795894)
+    p = p * r + splat(0.16666665459)
+    p = p * r + splat(0.50000001201)
+    let y = p * r
+    y = y * r
+    y = y + r
+    y = y + splat(1.0)
+    let e = (bits_of_float(z) + std.simd.u32x8.splat(127)) << std.simd.u32x8.splat(23)
+    y * float_of_bits(e)
+}
+
+/// x / (1 + e^-x)
+@inline(always)
+fn silu8(x: simd<f32, 8>) -> simd<f32, 8> {
+    x / (splat(1.0) + exp8(std.simd.f32x8.neg(x)))
+}
+
+/// CLIP's cheaper stand-in for GELU: x / (1 + e^(-1.702 x))
+@inline(always)
+fn quick_gelu8(x: simd<f32, 8>) -> simd<f32, 8> {
+    x / (splat(1.0) + exp8(x * splat(-1.702)))
+}
+
+/// x times the normal distribution function, after Abramowitz and Stegun 7.1.26 (error below 1.5e-7).
+@inline(always)
+fn gelu8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = splat(1.0)
+    let a = std.simd.f32x8.abs(x) * splat(0.70710678118)
+    let t = one / (one + splat(0.3275911) * a)
+    let p = splat(1.061405429)
+    p = p * t + splat(-1.453152027)
+    p = p * t + splat(1.421413741)
+    p = p * t + splat(-0.284496736)
+    p = p * t + splat(0.254829592)
+    let tail = p * t * exp8(std.simd.f32x8.neg(a * a)) * splat(0.5)
+    let zero = splat(0.0)
+    x * std.simd.f32x8.select(x < zero, tail, one - tail)
+}
+
+/// (e^x - e^-x) / (e^x + e^-x), written so that large inputs settle at -1 and 1.
+@inline(always)
+fn tanh8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = splat(1.0)
+    let e = exp8(x * splat(-2.0))
+    (one - e) / (one + e)
+}
+
+fn exp1(x: f32) -> f32 { std.simd.f32x8.lane(exp8(splat(x)), 0) }
+
+test "exp matches the double-precision library" {
+    let worst: f64 = 0.0
+    let x: f32 = -80.0
+    while x < 80.0 {
+        let want = std.f64.exp(x.to_f64())
+        let off = ((exp1(x).to_f64() - want) / want).abs()
+        if off > worst { worst = off }
+        x += 0.0371
+    }
+    assert worst < 0.0000002
+    assert exp1(0.0) == 1.0
+}
+
+test "activations match their definitions" {
+    let x: f32 = -9.0
+    let worst: f64 = 0.0
+    while x < 9.0 {
+        let d = x.to_f64()
+        let lane = splat(x)
+        let silu = (std.simd.f32x8.lane(silu8(lane), 3).to_f64() - d / (1.0 + std.f64.exp(-d))).abs()
+        let quick = (std.simd.f32x8.lane(quick_gelu8(lane), 5).to_f64() - d / (1.0 + std.f64.exp(-1.702 * d))).abs()
+        let gelu = (std.simd.f32x8.lane(gelu8(lane), 7).to_f64() - 0.5 * d * (1.0 + std.f64.erf(d / std.f64.sqrt(2.0)))).abs()
+        let tanh = (std.simd.f32x8.lane(tanh8(lane), 1).to_f64() - std.f64.tanh(d)).abs()
+        for off in [silu, quick, gelu, tanh] {
+            if off > worst { worst = off }
+        }
+        x += 0.0137
+    }
+    assert worst < 0.000002
+}

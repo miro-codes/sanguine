@@ -1,0 +1,67 @@
+namespace sanguine
+
+/// Everything that decides a picture, in one line of text. Whoever has the line has the picture.
+///
+/// The number after `sanguine` is the version. It goes up whenever the same line would give a
+/// different picture, so an old line never quietly draws something new.
+pub struct Recipe { pub sentence: str, pub canvas: Canvas }
+
+/// The line to pass on, such as `sanguine1 seed=42 512x512 a red fox in the snow`.
+pub fn Recipe.line(r: Recipe) -> str {
+    "sanguine1 seed=${r.canvas.seed} ${r.canvas.width}x${r.canvas.height} ${r.sentence}"
+}
+
+/// Takes a run of digits off `s`, starting at `at`. A number too large for 64 bits is none.
+priv fn number_at(s: str, mut at: u64) -> Option<u64> {
+    let start = at
+    let value: u64 = 0
+    try {
+        while at < s.len() && std.text.is_ascii_digit(s.byte(at)) {
+            value = value.checked_mul(10)?.checked_add((s.byte(at) - '0').to_u64())?
+            at += 1
+        }
+    } catch {
+        std.Overflow { .. } => { return .None }
+    }
+    if at == start { .None } else { .Some(value) }
+}
+
+/// Reads a size such as `768x512`: width, then height.
+pub fn read_size(s: str) -> Option<(u64, u64)> {
+    let at: u64 = 0
+    let width = number_at(s, mut at)?
+    if !s[at..].starts_with("x") { return .None }
+    at += 1
+    let height = number_at(s, mut at)?
+    if at == s.len() { .Some((width, height)) } else { .None }
+}
+
+/// Reads such a line back. Anything else is not a recipe, just a sentence.
+pub fn Recipe.read(line: str) -> Option<Recipe> {
+    let head = "sanguine1 seed="
+    if !line.starts_with(head) { return .None }
+    let at = head.len()
+    let seed = number_at(line, mut at)?
+    if !line[at..].starts_with(" ") { return .None }
+    at += 1
+    let bytes: [u8] = line
+    let end = std.bytes.find_byte(bytes, at, line.len(), ' ')
+    let (width, height) = read_size(line[at..end])?
+    let sentence = if end < line.len() { line[end + 1..].clone() } else { "" }
+    .Some(Recipe { sentence, canvas: Canvas { seed, width, height } })
+}
+
+test "a recipe line reads back as the same recipe" {
+    let r = Recipe {
+        sentence: "zwei  Füchse, 3x3 seed=7",
+        canvas: Canvas { seed: 18446744073709551615, width: 768, height: 512 },
+    }
+    let .Some(back) = Recipe.read(r.line()) else { assert false }
+    assert back.canvas.seed == r.canvas.seed && back.canvas.width == 768 && back.canvas.height == 512
+    assert back.sentence == r.sentence
+    let wrong = [
+        "a red fox", "sanguine1 seed= 512x512 a", "sanguine1 seed=1 512 a", "sanguine1 seed=1 512x512a fox",
+        "sanguine2 seed=1 512x512 a", "sanguine1 seed=99999999999999999999 512x512 a",
+    ]
+    for line in wrong { assert Recipe.read(line) is .None }
+}

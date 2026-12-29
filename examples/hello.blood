@@ -1,0 +1,11 @@
+namespace examples.hello
+
+/// The shortest way from a sentence to a picture: `hello MODEL` writes `fox.png`.
+pub fn main() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, sanguine.Problem } {
+    let file = std.sys.Fs.read(std.os.args()[0])?
+    let model = sanguine.Model.open(file)?
+    provide { std.tasks.PoolTasks } {
+        let picture = model.draw("a red fox in the snow", seed: 7)?
+        std.sys.Fs.write("fox.png", picture.png("my first picture"))?
+    }
+}

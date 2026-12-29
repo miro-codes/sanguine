@@ -1,0 +1,128 @@
+namespace sanguine
+
+/// A finished picture: rows of red, green and blue, one byte each.
+pub struct Picture {
+    pub width: u64
+    pub height: u64
+    pub rgb: Vec<u8>
+}
+
+/// Sixteen hex digits that stand for every pixel. Equal fingerprints mean equal pictures.
+pub fn Picture.fingerprint(p: Picture) -> str { std.enc.hex_str(std.crypto.sha256(p.rgb))[0..16].clone() }
+
+const SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+/// 8 bits per color, red green blue, not interlaced.
+const PLAIN: [u8; 5] = [8, 2, 0, 0, 0]
+/// The name of our text chunk, uncompressed and without a language.
+const LABEL: [u8; 13] = [0x73, 0x61, 0x6e, 0x67, 0x75, 0x69, 0x6e, 0x65, 0, 0, 0, 0, 0]
+
+priv fn chunk(mut out: Vec<u8>, kind: [u8], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let from = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32(out.view_of()[from..]))
+}
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (x, y, z) = (a.to_i32(), b.to_i32(), c.to_i32())
+    let p = x + y - z
+    let (da, db, dc) = ((p - x).abs(), (p - y).abs(), (p - z).abs())
+    if da <= db && da <= dc { a } else if db <= dc { b } else { c }
+}
+
+/// The picture as a PNG file, with one line of text inside, such as its recipe.
+pub fn Picture.png(p: Picture, note: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes(SIGNATURE)
+    let head = Vec.new<u8>()
+    head.push_u32_be(p.width.to_u32())
+    head.push_u32_be(p.height.to_u32())
+    head.push_bytes(PLAIN)
+    chunk(mut out, b"IHDR", head)
+    let text = Vec.new<u8>()
+    text.push_bytes(LABEL)
+    text.push_str(note)
+    chunk(mut out, b"iTXt", text)
+    let row = p.width * 3
+    let raw = Vec.with_capacity<u8>((row + 1) * p.height)
+    for y in 0..p.height {
+        raw.push(4)
+        for i in 0..row {
+            let at = y * row + i
+            let left: u8 = if i >= 3 { p.rgb[at - 3] } else { 0 }
+            let up: u8 = if y > 0 { p.rgb[at - row] } else { 0 }
+            let corner: u8 = if i >= 3 && y > 0 { p.rgb[at - row - 3] } else { 0 }
+            raw.push(p.rgb[at].wrapping_sub(paeth(left, up, corner)))
+        }
+    }
+    chunk(mut out, b"IDAT", std.compress.deflate.deflate_zlib(raw))
+    chunk(mut out, b"IEND", b"")
+    out
+}
+
+/// The bytes inside a PNG, unless they are damaged or more than the picture has room for.
+priv fn unpacked(packed: [u8], room: u64) -> Option<Vec<u8>> {
+    try { .Some(std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: room })?) } catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated => .None,
+        std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch => .None,
+        std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => .None,
+    }
+}
+
+/// Reads back a PNG that `Picture.png` wrote: the picture and its line of text. A file from elsewhere,
+/// or one that a website has converted, is `None`.
+pub fn Picture.read(file: [u8]) -> Option<(Picture, str)> {
+    if file.len() < 8 || !std.bytes.eq(file[0..8], SIGNATURE) { return .None }
+    let (width, height): (u64, u64) = (0, 0)
+    let note = Option<str>.None
+    let packed = Vec.new<u8>()
+    let at: u64 = 8
+    while at + 12 <= file.len() {
+        let n = std.bytes.load_u32_be(file, at).to_u64()
+        if n > file.len() - at - 12 { return .None }
+        let kind = file[at + 4..at + 8]
+        let body = file[at + 8..at + 8 + n]
+        if std.bytes.load_u32_be(file, at + 8 + n) != std.hash.crc32(file[at + 4..at + 8 + n]) { return .None }
+        if std.bytes.eq(kind, b"IHDR") {
+            if n != 13 || !std.bytes.eq(body[8..], PLAIN) { return .None }
+            width = std.bytes.load_u32_be(body, 0).to_u64()
+            height = std.bytes.load_u32_be(body, 4).to_u64()
+        }
+        if std.bytes.eq(kind, b"iTXt") && n > LABEL.len() && std.bytes.eq(body[0..LABEL.len()], LABEL) {
+            note = .Some(std.text.from_utf8_lossy(body[LABEL.len()..]))
+        }
+        if std.bytes.eq(kind, b"IDAT") { packed.push_bytes(body) }
+        at += n + 12
+    }
+    if width == 0 || height == 0 || width > 65536 || height > 65536 { return .None }
+    let row = width * 3
+    let .Some(raw) = unpacked(packed, (row + 1) * height) else { return .None }
+    if raw.len() != (row + 1) * height { return .None }
+    let rgb = Vec.filled<u8>(row * height, 0)
+    for y in 0..height {
+        if raw[y * (row + 1)] != 4 { return .None }
+        for i in 0..row {
+            let to = y * row + i
+            let left: u8 = if i >= 3 { rgb[to - 3] } else { 0 }
+            let up: u8 = if y > 0 { rgb[to - row] } else { 0 }
+            let corner: u8 = if i >= 3 && y > 0 { rgb[to - row - 3] } else { 0 }
+            rgb[to] = raw[y * (row + 1) + 1 + i].wrapping_add(paeth(left, up, corner))
+        }
+    }
+    .Some((Picture { width, height, rgb }, note?))
+}
+
+test "a PNG reads back as the same picture and note" {
+    let rgb = Vec.new<u8>()
+    for i in 0..5 * 4 * 3 { rgb.push((i * 37 % 256).to_u8()) }
+    let p = Picture { width: 5, height: 4, rgb }
+    let file = p.png("two foxes 🦊")
+    let .Some((back, note)) = Picture.read(file) else { assert false }
+    assert note == "two foxes 🦊"
+    assert back.width == 5 && back.height == 4 && std.bytes.eq(back.rgb, p.rgb)
+    assert back.fingerprint() == p.fingerprint()
+    file[60] = file[60] ^ 1
+    assert Picture.read(file) is .None
+    assert Picture.read(b"not a picture") is .None
+}

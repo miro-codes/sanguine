@@ -1,0 +1,122 @@
+namespace sanguine
+
+priv struct Entry { name: str, kind: str, rows: u64, cols: u64, from: u64, to: u64 }
+
+/// Writes a compact model file from published safetensors files.
+///
+/// Large matrices shrink from 32 to 8 bits per weight. Every run of 288 weights in a row gets its own
+/// factor, the largest of them divided by 127, so nothing is cut off. The result is itself a
+/// safetensors file, with the factors of `x.weight` under the name `x.scale`.
+pub struct Shrinker {
+    priv data: std.bytes.Bytes
+    priv entries: Vec<Entry>
+}
+
+/// Room for the table of contents at the start of the file.
+const HEAD: u64 = 131072
+
+/// Smaller tensors stay as they are: they weigh nothing, and the first and last layers matter most.
+const SMALL: u64 = 65536
+
+/// `room` is a guess at the size of the result, to reserve memory once.
+pub fn Shrinker.new(room: u64) -> Shrinker {
+    let data = std.bytes.Bytes.with_capacity(room + HEAD)
+    data.resize(HEAD, ' ')
+    Shrinker { data, entries: Vec.new<Entry>() }
+}
+
+/// Keeps some bytes exactly as they are, such as a vocabulary.
+pub fn Shrinker.keep(mut s: Shrinker, name: str, bytes: [u8]) {
+    s.put(name, "U8", 1, bytes.len(), bytes)
+}
+
+priv fn Shrinker.put(mut s: Shrinker, name: str, kind: str, rows: u64, cols: u64, bytes: [u8]) {
+    while s.data.len() % 4 != 0 { s.data.push_byte(0) }
+    let from = s.data.len() - HEAD
+    s.data.push_bytes(bytes)
+    s.entries.push(Entry { name: name.clone(), kind: kind.clone(), rows, cols, from, to: from + bytes.len() })
+}
+
+/// Adds every tensor of an open safetensors file as `part.name`, except names that start with `not`.
+pub fn Shrinker.add(mut s: Shrinker, part: str, from: Weights, not: str) fails { Problem } {
+    let names = from.names()
+    names.sort()
+    for name in names {
+        if name.starts_with(not) || name.ends_with("position_ids") { continue }
+        let bytes = from.raw(name)?
+        // Rows are the outputs, the first number of a matrix's shape.
+        let rows = if name.ends_with(".weight") { from.rows(name)? } else { bytes.len() / 4 }
+        s.shrink("$part.$name", bytes, rows)
+    }
+}
+
+priv fn Shrinker.shrink(mut s: Shrinker, name: str, bytes: [u8], rows: u64) {
+    let count = bytes.len() / 4
+    let k = count / rows
+    if count < SMALL || rows == count {
+        s.put(name, "F32", rows, k, bytes)
+        return
+    }
+    let small = Vec.with_capacity<u8>(count)
+    let factors = Vec.new<u8>()
+    for r in 0..rows {
+        let p: u64 = 0
+        while p < k {
+            let n = std.num.min(KC, k - p)
+            let run = bytes[(r * k + p) * 4..(r * k + p + n) * 4]
+            let top: f32 = 0.0
+            for i in 0..n { top = std.f32.max(top, number(run, i).abs()) }
+            let factor = top / 127.0
+            factors.push_u32_le(factor.to_bits())
+            for i in 0..n {
+                let q = if factor > 0.0 { std.f32.round_ties_even(number(run, i) / factor) } else { 0.0 }
+                small.push(std.num.clamp(q, -127.0, 127.0).to_i8().to_u8())
+            }
+            p += n
+        }
+    }
+    s.put(name, "I8", rows, k, small)
+    s.put(name.replace(".weight", ".scale"), "F32", rows, factors.len() / 4 / rows, factors)
+}
+
+/// The finished file. `about` is a JSON object of strings that says where the weights come from.
+pub fn Shrinker.finish(move s: Shrinker, about: str) -> std.bytes.Bytes fails { Problem } {
+    let head = "{\"__metadata__\":$about"
+    for e in s.entries {
+        head.push(",\"${e.name}\":{\"dtype\":\"${e.kind}\",\"shape\":[${e.rows},${e.cols}],\"data_offsets\":[${e.from},${e.to}]}")
+    }
+    head.push("}")
+    if head.len() + 8 > HEAD { fail Problem { what: "the table of contents is too long" } }
+    s.data.put_u64_le(0, HEAD - 8)
+    let _ = std.slice.copy_bytes(mut s.data.slice_mut(8, 8 + head.len()), head)
+    s.data
+}
+
+test "shrunken weights are close, and everything else is untouched" {
+    let n: u64 = 300
+    let rows: u64 = 256
+    let big = Vec.new<u8>()
+    for i in 0..n * rows { big.push_u32_le(((i * 7919 % 2001).to_f32() * 0.001 - 1.0).to_bits()) }
+    let bias = Vec.new<u8>()
+    for i in 0..rows { bias.push_u32_le(i.to_f32().to_bits()) }
+    let head = "{\"a.weight\":{\"dtype\":\"F32\",\"shape\":[$rows,$n],\"data_offsets\":[0,${big.len()}]},\"a.bias\":{\"dtype\":\"F32\",\"shape\":[$rows],\"data_offsets\":[${big.len()},${big.len() + bias.len()}]}}"
+    let file = Vec.new<u8>()
+    file.push_u64_le(head.len())
+    file.push_str(head)
+    file.push_bytes(big)
+    file.push_bytes(bias)
+    let s = Shrinker.new(100000)
+    s.keep("words", b"abc")
+    s.add("part", Weights.open(file)?, "none")?
+    let small = s.finish("{\"from\":\"a test\"}")?
+    let w = Weights.open(small.view_of())?
+    assert std.bytes.eq(w.raw("words")?, b"abc")
+    let layer = w.layer("part.a", n * rows, rows)?
+    assert layer.weight.len() == n * rows && layer.scale.len() == rows * 2 * 4
+    let worst: f32 = 0.0
+    for r in 0..rows { for i in 0..n {
+        worst = std.f32.max(worst, (layer.at(r, i, n) - number(big, r * n + i)).abs())
+    } }
+    assert worst < 0.004
+    for r in 0..rows { assert number(layer.bias, r) == r.to_f32() }
+}

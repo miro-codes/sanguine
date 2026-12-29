@@ -1,0 +1,115 @@
+namespace sanguine
+
+/// Something Sanguine cannot do, and why: a broken model file, or a picture size it does not support.
+pub struct Problem { pub what: str }
+
+@derive(Copy)
+priv struct Place { from: u64, to: u64, bytes: bool, rows: u64 }
+
+/// The tensors of one safetensors file, by name. The numbers stay in the mapped file.
+pub struct Weights {
+    data: [u8]
+    places: Map<str, Place>
+}
+
+/// Reads the table of contents: eight bytes of length, then JSON, then the numbers.
+pub fn Weights.open(file: [u8]) -> Weights fails { Problem } {
+    if file.len() < 8 { fail Problem { what: "the model file is too short" } }
+    let n = std.bytes.load_u64_le(file, 0)
+    if n > file.len() - 8 { fail Problem { what: "the model file ends inside its header" } }
+    let data = file[8 + n..]
+    let places: Map<str, Place> = Map.new()
+    try {
+        let c = std.json.Cursor.new(file[8..8 + n])
+        while c.next_field()? is .Some(f) {
+            let name = std.bytes.to_str(f.key_raw)?
+            if name == "__metadata__" { continue }
+            let kind = f.value.field("dtype")?.as_str()?
+            let at = f.value.field("data_offsets")?
+            let (from, to) = (at.index(0)?.as_u64()?, at.index(1)?.as_u64()?)
+            if from > to || to > data.len() { fail Problem { what: "$name lies outside the model file" } }
+            let rows: u64 = 1
+            let shape = f.value.field("shape")?
+            if shape.next_elem()? is .Some(n) { rows = n.as_u64()? }
+            places.insert(move name, Place { from, to, bytes: kind != "F32", rows })
+        }
+    } catch {
+        std.json.Bad { .. } => { fail Problem { what: "the model file's header is not valid JSON" } },
+        std.Malformed { .. } => { fail Problem { what: "a tensor name is not UTF-8" } },
+        _ => ?,
+    }
+    Weights { data, places }
+}
+
+pub fn Weights.names(w: Weights) -> Vec<str> {
+    let out = Vec.new<str>()
+    for name in w.places.keys_view() { out.push(name.clone()) }
+    out
+}
+
+priv fn Weights.place(w: Weights, name: str) -> Place fails { Problem } {
+    let .Some(p) = w.places.get_view_str(name) else { fail Problem { what: "$name is missing from the model file" } }
+    Place { from: p.from, to: p.to, bytes: p.bytes, rows: p.rows }
+}
+
+/// A tensor's bytes as they lie in the file.
+pub fn Weights.raw(w: Weights, name: str) -> [u8] from { w } fails { Problem } {
+    let p = w.place(name)?
+    w.data[p.from..p.to]
+}
+
+/// The first number of a tensor's shape.
+pub fn Weights.rows(w: Weights, name: str) -> u64 fails { Problem } { w.place(name)?.rows }
+
+/// A layer with `count` weights and, if the file has them, `outputs` biases.
+pub fn Weights.layer(w: Weights, name: str, count: u64, outputs: u64) -> Layer from { w } fails { Problem } {
+    let a = w.place("$name.weight")?
+    let none = Place { from: 0, to: 0, bytes: false, rows: 0 }
+    let (s, b) = (none, none)
+    let size = if a.bytes { count } else { count * 4 }
+    if a.bytes { s = w.place("$name.scale")? }
+    if w.places.contains_str("$name.bias") { b = w.place("$name.bias")? }
+    let runs = (count / outputs + KC - 1) / KC * outputs
+    if a.to - a.from != size || (a.bytes && s.to - s.from != runs * 4) || (b.to != b.from && b.to - b.from != outputs * 4) {
+        fail Problem { what: "$name does not have the expected size" }
+    }
+    Layer { weight: w.data[a.from..a.to], scale: w.data[s.from..s.to], bias: w.data[b.from..b.to] }
+}
+
+/// One weight as a number, whichever way it is stored. `k` is the length of a row.
+pub fn Layer.at(l: Layer, row: u64, i: u64, k: u64) -> f32 {
+    if l.scale.len() == 0 { return number(l.weight, row * k + i) }
+    l.weight[row * k + i].to_i8().to_f32() * number(l.scale, row * ((k + KC - 1) / KC) + i / KC)
+}
+
+test "a safetensors file opens and lends its numbers" {
+    let head = "{\"__metadata__\":{\"format\":\"pt\"},\"a.weight\":{\"dtype\":\"F32\",\"shape\":[1,2],\"data_offsets\":[0,8]},\"a.bias\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,12]},\"b.weight\":{\"dtype\":\"I8\",\"shape\":[1,2],\"data_offsets\":[12,14]},\"b.scale\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[14,18]}}"
+    let file = Vec.new<u8>()
+    file.push_u64_le(head.len())
+    file.push_str(head)
+    for x in [1.5f32, -2.0f32, 0.25f32] { file.push_u32_le(x.to_bits()) }
+    file.push_bytes(b"\x02\xfd")
+    file.push_u32_le(0.5f32.to_bits())
+    let w = Weights.open(file)?
+    let a = w.layer("a", 2, 1)?
+    assert a.at(0, 1, 2) == -2.0
+    assert number(a.bias, 0) == 0.25
+    let b = w.layer("b", 2, 1)?
+    assert b.at(0, 0, 2) == 1.0
+    assert b.at(0, 1, 2) == -1.5
+    let missing = try {
+        let _ = w.layer("c", 2, 1)?
+        false
+    } catch { Problem { .. } => true }
+    assert missing
+    let wrong = try {
+        let _ = w.layer("a", 3, 1)?
+        false
+    } catch { Problem { .. } => true }
+    assert wrong
+    let short = try {
+        let _ = Weights.open(file.view_of()[0..40])?
+        false
+    } catch { Problem { .. } => true }
+    assert short
+}

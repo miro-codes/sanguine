@@ -1,0 +1,164 @@
+namespace sanguine
+
+/// The number of words the text model reads, filled up with end marks.
+pub const WORDS: u64 = 77
+const START: u32 = 49406
+const END: u32 = 49407
+
+/// CLIP's vocabulary: which two pieces join into which bigger piece. Smaller numbers join first.
+pub struct Vocabulary {
+    letters: Vec<u32>
+    joins: Map<u64, u32>
+}
+
+/// CLIP writes every byte as one visible character: printable bytes as themselves, the rest from
+/// U+0100 on. Bytes are numbered in that order.
+priv fn byte_order() -> Vec<u32> {
+    let order = Vec.new<u32>()
+    for b in 0..256 {
+        let u: u32 = b.to_u32()
+        if (u >= 33 && u <= 126) || (u >= 161 && u <= 172) || u >= 174 { order.push(u) }
+    }
+    for b in 0..256 {
+        let u: u32 = b.to_u32()
+        if !((u >= 33 && u <= 126) || (u >= 161 && u <= 172) || u >= 174) { order.push(u) }
+    }
+    order
+}
+
+/// Builds the vocabulary from CLIP's `merges.txt`, one join per line, most important first.
+pub fn Vocabulary.read(text: str) -> Vocabulary fails { Problem } {
+    let order = byte_order()
+    let letters = Vec.filled<u32>(256, 0)
+    let names: Map<str, u32> = Map.with_capacity(100000)
+    let hidden: u32 = 256
+    for i in 0..256 {
+        let byte = order[i]
+        letters[byte.to_u64()] = i.to_u32()
+        let shown = byte
+        if i >= 188 {
+            shown = hidden
+            hidden += 1
+        }
+        let raw = Vec.new<u8>()
+        let _ = raw.push_scalar(shown)
+        let name = std.text.from_utf8_lossy(raw)
+        names.insert(name.clone(), i.to_u32())
+        name.push("</w>")
+        names.insert(move name, i.to_u32() + 256)
+    }
+    let joins: Map<u64, u32> = Map.with_capacity(100000)
+    let next: u32 = 512
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len() {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        let line = text[start..end]
+        if line.starts_with("#version") || line.is_empty() { continue }
+        let gap = std.bytes.find_byte(bytes, start, end, ' ')
+        if gap == end { fail Problem { what: "merges.txt has a line without two pieces" } }
+        let left = text[start..gap]
+        let right = text[gap + 1..end]
+        let a = names.get_str(left) ?? END
+        let b = names.get_str(right) ?? END
+        if a == END || b == END { fail Problem { what: "merges.txt joins an unknown piece" } }
+        joins.insert((a.to_u64() << 32) | b.to_u64(), next)
+        names.insert("$left$right", next)
+        next += 1
+    }
+    if next != START { fail Problem { what: "merges.txt is not CLIP's" } }
+    Vocabulary { letters, joins }
+}
+
+/// Cuts one word into the biggest known pieces and appends their numbers.
+priv fn spell(v: Vocabulary, word: [u8], mut out: Vec<u32>) {
+    let n = word.len()
+    let parts = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        let id = v.letters[word[i].to_u64()]
+        parts.push(if i + 1 == n { id + 256 } else { id })
+    }
+    while parts.len() > 1 {
+        let best = END
+        for i in 0..parts.len() - 1 {
+            let key = (parts[i].to_u64() << 32) | parts[i + 1].to_u64()
+            let join = v.joins.get(key) ?? END
+            if join < best { best = join }
+        }
+        if best == END { break }
+        let kept = Vec.with_capacity<u32>(parts.len())
+        let i: u64 = 0
+        while i < parts.len() {
+            if i + 1 < parts.len() {
+                let key = (parts[i].to_u64() << 32) | parts[i + 1].to_u64()
+                if (v.joins.get(key) ?? END) == best {
+                    kept.push(best)
+                    i += 2
+                    continue
+                }
+            }
+            kept.push(parts[i])
+            i += 1
+        }
+        parts = kept
+    }
+    for p in parts { out.push(p) }
+}
+
+@derive(Copy)
+enum Kind { Space, Letter, Digit, Mark }
+
+priv fn kind_of(c: std.text.Char) -> Kind {
+    if std.text.is_whitespace(c) { return .Space }
+    if std.text.is_alphabetic(c) { return .Letter }
+    if std.text.is_alphanumeric(c) { return .Digit }
+    .Mark
+}
+
+/// The numbers CLIP gives a prompt: a start mark, up to 75 pieces, end marks up to 77.
+/// Capital letters do not count. Letters stay together, digits stand alone, other signs stay together.
+pub fn Vocabulary.tokens(v: Vocabulary, prompt: str) -> Vec<u32> {
+    let text = std.text.lower(prompt)
+    let bytes: [u8] = text
+    let out: Vec<u32> = [START]
+    let at: u64 = 0
+    while at < bytes.len() {
+        let first = std.text.decode_char(text, at)
+        let end = at + first.len
+        match kind_of(first.c) {
+            .Space => {
+                at = end
+                continue
+            },
+            .Digit => (),
+            .Letter => {
+                while end < bytes.len() {
+                    let c = std.text.decode_char(text, end)
+                    if !(kind_of(c.c) is .Letter) { break }
+                    end += c.len
+                }
+            },
+            .Mark => {
+                let short: u64 = 0
+                for tail in ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"] {
+                    if short == 0 && text[at..].starts_with(tail) { short = tail.len() }
+                }
+                if short > 0 {
+                    end = at + short
+                } else {
+                    while end < bytes.len() {
+                        let c = std.text.decode_char(text, end)
+                        if !(kind_of(c.c) is .Mark) { break }
+                        end += c.len
+                    }
+                }
+            },
+        }
+        spell(v, bytes[at..end], mut out)
+        at = end
+    }
+    out.truncate(WORDS - 1)
+    for _ in out.len()..WORDS { out.push(END) }
+    out
+}
