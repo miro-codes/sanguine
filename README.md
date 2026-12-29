@@ -9,13 +9,18 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2B1A16" alt="MIT license"></a>
 </p>
 
-**Type a sentence, get a picture.** On your own computer: no account, no cloud, no graphics card, no Python.
+<h3 align="center">A picture in about a second. On the processor, without a graphics card.</h3>
 
-Sanguine is a small framework for making pictures from text, written from scratch in
-[Blood](https://blood-lang.org). There is no PyTorch underneath, no CUDA and no maths library. Every step from
-your words to the finished picture is in 2,500 lines of Blood that you can read in an evening.
+<p align="center">
+  <a href="#how-fast-it-is">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
+      <img src="assets/speed-light.svg" width="100%" alt="Seconds for one picture: 0.6 on an AMD EPYC 9V45, 1.0 on an Intel Xeon 8573C, 1.2 on an Apple M1, 2.3 on an AMD EPYC 7763">
+    </picture>
+  </a>
+</p>
 
-And it is exact. **The same line gives the same picture, down to the last bit**, on every computer it runs on.
+<p align="center"><sub>Measured, for one picture of 512x512 pixels with the model SDXS-512-DreamShaper. <a href="#how-fast-it-is">More processors, and how PyTorch does</a></sub></p>
 
 <table>
   <tr>
@@ -31,6 +36,53 @@ And it is exact. **The same line gives the same picture, down to the last bit**,
 </table>
 
 <p align="center"><sub>All drawn by Sanguine, and so is the landscape at the top. <a href="gallery">More pictures</a></sub></p>
+
+**Type a sentence, get a picture.** On your own computer: no account, no cloud, no graphics card, no Python.
+
+Sanguine is a small framework for making pictures from text, written from scratch in
+[Blood](https://blood-lang.org). There is no PyTorch underneath, no CUDA and no maths library. Every step from
+your words to the finished picture is in 2,500 lines of Blood that you can read in an evening.
+
+And it is exact. **The same line gives the same picture, down to the last bit**, on every computer it runs on.
+
+## How fast it is
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/speed-chart-dark.svg">
+  <img src="assets/speed-chart-light.svg" width="100%" alt="A chart of the times in the table below">
+</picture>
+
+<details>
+<summary><b>The same as a table</b></summary>
+
+| Processor | | Cores | System | Sanguine | PyTorch |
+|---|---|---|---|--:|--:|
+| AMD EPYC 9V45 | Zen 5, as in Ryzen 9000 | 2 | Linux | **0.6 s** | 0.8 s |
+| Intel Xeon 6975P-C | Granite Rapids | 2 | Linux | **0.8 s** | 0.7 s |
+| AMD EPYC 9V74 | Zen 4, as in Ryzen 7000 | 2 | Linux | **0.9 s** | 1.7 s |
+| Intel Xeon 8573C | Emerald Rapids | 2 | Linux | **1.0 s** | 2.2 s |
+| Arm Neoverse-V3 | cloud server | 4 | Linux | **1.1 s** | 1.0 s |
+| Apple M1 | Macs from 2020 | 3 | macOS | **1.2 s** | 3.7 s |
+| Arm Neoverse-N2 | cloud server | 4 | Linux | **1.3 s** | 1.1 s |
+| Intel Xeon 8370C | Ice Lake | 2 | Windows | **1.5 s** | 2.9 s |
+| AMD EPYC 7763 | Zen 3, as in Ryzen 5000 | 2 | Windows | **2.3 s** | 3.6 s |
+
+</details>
+
+**The model** is the same in every row, and the only one so far:
+
+| Model | Steps | Weights | On disk | Memory while drawing |
+|---|---|---|---|---|
+| [SDXS-512-DreamShaper](https://huggingface.co/IDKiro/sdxs-512-dreamshaper) | 1 | 8 bits | 454 MB | 680 MB |
+
+**The computers** are the ones GitHub lends out for tests, with just two to four cores each. PyTorch drew the same
+picture with the same model on the same computer. It got to try 32 and 16 bits per number, and its best time counts. On
+three processors that are made for these 16 bits, PyTorch is slightly faster. On the other six, Sanguine takes between a
+third and three quarters of the time. You can check all of it: [the script](compare/pytorch.py),
+[the runs](https://github.com/miro-helmke/sanguine/actions/workflows/compare.yml).
+
+**How fast is yours?** `sanguine --speed` draws the picture three times and prints your processor and the time.
+[Send it in](https://github.com/miro-helmke/sanguine/issues/new?template=speed.yml), and it gets a row.
 
 ## Get started
 
@@ -112,7 +164,7 @@ commands: `sanguine "a lighthouse on a cliff, oil painting"`. When Sanguine asks
 After every picture, Sanguine prints two things:
 
 ```
-a-red-fox-in-the-snow-7.png  (7.7 s)
+a-red-fox-in-the-snow-7.png  (1.2 s)
   recipe       sanguine1 seed=7 512x512 a red fox in the snow
   fingerprint  8231195a601da4b5
 ```

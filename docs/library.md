@@ -153,8 +153,9 @@ const sanguine = await load(readFileSync('sanguine.wasm'), readFileSync('sdxs-51
 const { width, height, rgb } = sanguine.draw('a red fox in the snow', { seed: 7, width: 256, height: 256 })
 ```
 
-The pictures are the same as everywhere else, bit for bit. WebAssembly runs on one core here, so a 512x512 picture takes
-about half a minute, and it needs about 700 MB of memory. `draw` blocks until it is done: in a browser, call it from a worker.
+The pictures are the same as everywhere else, bit for bit. WebAssembly runs on one core here, so a 512x512 picture takes 9
+to 30 seconds, depending on the processor, and about 700 MB of memory. `draw` blocks until it is done: in a browser, call it
+from a worker.
 
 To build it yourself:
 

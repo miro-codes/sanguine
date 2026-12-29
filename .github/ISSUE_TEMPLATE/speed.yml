@@ -1,0 +1,21 @@
+name: How fast is your computer?
+description: Add it to the table in the README
+title: "Speed: "
+labels: [speed]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Close other programs, start `sanguine --speed` in a terminal and paste what it prints.
+  - type: textarea
+    id: result
+    attributes:
+      label: What Sanguine printed
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: computer
+    attributes:
+      label: What kind of computer is it?
+      placeholder: A laptop from 2023 with 16 GB of memory
