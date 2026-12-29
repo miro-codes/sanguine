@@ -18,6 +18,8 @@ pub struct Options {
     open: bool,
     @cli.Command(help: "Redraw PNG files from the recipes inside them and compare every pixel")
     check: bool,
+    @cli.Command(help: "Measure how fast this computer draws")
+    speed: bool,
     @cli.Command(help: "Use this model file instead of the one from the first start")
     model: Option<str>,
 }
@@ -151,6 +153,10 @@ priv fn run(o: Options) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, 
     defer close(move file)
     let model = sanguine.Model.open(file.view_of())?
     if o.check { return check(model, o.sentence)? }
+    if o.speed {
+        speed(model)?
+        return true
+    }
     if o.sentence.is_empty() { ask(model, o)? } else { draw(model, o, sentence, o.open)? }
     true
 }

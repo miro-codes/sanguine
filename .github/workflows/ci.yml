@@ -107,6 +107,8 @@ jobs:
         run: ./sanguine a red fox in the snow --seed 7 --size 256x256
       - name: Draw every picture again and compare
         run: ./sanguine --check gallery
+      - name: Measure the speed
+        run: ./sanguine --speed
 
   wasm:
     name: Pictures in WebAssembly

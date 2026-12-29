@@ -1,0 +1,63 @@
+namespace app
+
+/// What a program of the system prints, or `None` if it is not there.
+priv fn answer(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    try { .Some(std.sys.Process.run(c)?.stdout) } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None
+    }
+}
+
+/// The text between a label and the end of its line.
+priv fn after(text: str, label: str) -> str {
+    let at = text.find(label) ?? text.len()
+    if at == text.len() { return "?" }
+    let rest = text[at + label.len()..]
+    rest[0..rest.find("\n") ?? rest.len()].trim().clone()
+}
+
+/// The processor's name, as its maker wrote it, and the number of threads it runs at once.
+priv fn processor() -> (str, str) needs { std.sys.Process, std.sys.Env } {
+    match std.os.target() {
+        .Windows => {
+            let key = "HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"
+            let name = answer("reg", ["query", key, "/v", "ProcessorNameString"]) ?? ""
+            (after(name, "REG_SZ"), std.sys.Env.var_non_empty("NUMBER_OF_PROCESSORS") ?? "?")
+        },
+        .MacOs => {
+            let name = answer("sysctl", ["-n", "machdep.cpu.brand_string"]) ?? "?"
+            let threads = answer("sysctl", ["-n", "hw.ncpu"]) ?? "?"
+            (name.trim().clone(), threads.trim().clone())
+        },
+        _ => {
+            let text = answer("lscpu", []) ?? ""
+            (after(text, "Model name:"), after(text, "\nCPU(s):"))
+        },
+    }
+}
+
+/// Draws the same picture three times and prints a line for the table of speeds.
+pub fn speed(model: sanguine.Model) needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { sanguine.Problem, std.sys.IoError } {
+    std.sys.Stdio.write_out("Drawing \"a red fox in the snow\" three times, 512x512 ...\n")?
+    let best = std.u64.MAX
+    let print = ""
+    for _ in 0..3 {
+        let t0 = std.perf.now_ns()
+        print = model.draw("a red fox in the snow", seed: 7)?.fingerprint()
+        let tenths = (std.perf.now_ns() - t0 + 50000000) / 100000000
+        std.sys.Stdio.write_out("  ${tenths / 10}.${tenths % 10} s\n")?
+        best = std.num.min(best, tenths)
+    }
+    if print != "fde12099cf7ee8ae" { fail sanguine.Problem { what: "this is not the picture it should be ($print), please report this" } }
+    let system = match std.os.target() { .Windows => "Windows", .MacOs => "macOS", _ => "Linux" }
+    let (name, threads) = processor()
+    if std.sys.Env.var_non_empty("BLOOD_THREADS") is .Some(n) { threads = "$n of $threads" }
+    std.sys.Stdio.write_out("\n| $name | $threads | $system | ${best / 10}.${best % 10} s |\n")?
+}
+
+test "a processor's name is found in what the system prints" {
+    assert after("Architecture: x86_64\nModel name:      Neoverse-N2\nStepping: r0p0\n", "Model name:") == "Neoverse-N2"
+    assert after("    ProcessorNameString    REG_SZ    AMD EPYC 7763 64-Core Processor                \r\n", "REG_SZ") == "AMD EPYC 7763 64-Core Processor"
+    assert after("nothing", "Model name:") == "?"
+}
