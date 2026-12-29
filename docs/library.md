@@ -155,7 +155,7 @@ const { width, height, rgb } = sanguine.draw('a red fox in the snow', { seed: 7,
 ```
 
 The pictures are the same as everywhere else, bit for bit. WebAssembly runs on one core here, so a 512x512 picture takes 9
-to 30 seconds, depending on the processor, and about 700 MB of memory. `draw` blocks until it is done: in a browser, call it
+to 35 seconds, depending on the processor, and about 700 MB of memory. `draw` blocks until it is done: in a browser, call it
 from a worker.
 
 To build it yourself:
