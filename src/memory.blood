@@ -32,6 +32,9 @@ pub layer Memory.Fresh: Memory {
     fn keep_bytes(move used: Vec<u8>) { let _ = move used }
 }
 
+/// How many times too long a block may be. A longer one is kept for somebody who needs it.
+const SPARE: u64 = 4
+
 /// Keeps what comes back for the next one. The layers of a model ask for the same few sizes again
 /// and again.
 pub layer Memory.Shelf: Memory {
@@ -43,15 +46,15 @@ pub layer Memory.Shelf: Memory {
         if used.len() == n { used } else { Vec.filled<f32>(n, 0.0) }
     }
     fn room(n: u64) -> Vec<f32> {
-        let used = of_numbers.with({ mut all => pick(mut all, n, std.u64.MAX) })
+        let used = of_numbers.with({ mut all => pick(mut all, n, n * SPARE) })
         if used.len() >= n { used } else { Vec.filled<f32>(n, 0.0) }
     }
     fn wholes(n: u64) -> Vec<i32> {
-        let used = of_wholes.with({ mut all => pick(mut all, n, std.u64.MAX) })
+        let used = of_wholes.with({ mut all => pick(mut all, n, n * SPARE) })
         if used.len() >= n { used } else { Vec.filled<i32>(n, 0) }
     }
     fn bytes(n: u64) -> Vec<u8> {
-        let used = of_bytes.with({ mut all => pick(mut all, n, std.u64.MAX) })
+        let used = of_bytes.with({ mut all => pick(mut all, n, n * SPARE) })
         if used.len() >= n { used } else { Vec.zeroed_u8(n) }
     }
     fn keep(move used: Vec<f32>) { of_numbers.with({ mut all => all.push(move used) }) }

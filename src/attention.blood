@@ -90,7 +90,7 @@ pub fn attention(q: Tensor, k: Tensor, v: Tensor, how: Attention = Attention {})
         let y = i * some / heads
         let query = Vec.filled<Lane16>(depth, Lane16.zero())
         let mix = Vec.filled<Lane16>(tokens, Lane16.zero())
-        let scores = Vec.filled<f32>(tokens * 16, 0.0)
+        let scores = Memory.room(tokens * 16)
         for part_head in 0..some {
             let head = (i * some) % heads + part_head
             let first = head * depth
@@ -105,9 +105,9 @@ pub fn attention(q: Tensor, k: Tensor, v: Tensor, how: Attention = Attention {})
                         hi: if left > 8 { load_part(qs, at + 8, left - 8) } else { splat(0.0) },
                     }
                 }
-                std.slice.fill(mut scores.view_of_mut(), 0.0)
+                std.slice.fill(mut scores.slice_mut(0, tokens * 16), 0.0)
                 multiply(keys.view_of()[first * 4..], channels * 4, tokens, query, mut scores, 16)
-                softmax(scores, scale, causal, y * w + x0, mut mix)
+                softmax(scores.view_of()[0..tokens * 16], scale, causal, y * w + x0, mut mix)
                 let m: u64 = 0
                 while m < tokens {
                     let n = std.num.min(KC, tokens - m)
@@ -127,6 +127,7 @@ pub fn attention(q: Tensor, k: Tensor, v: Tensor, how: Attention = Attention {})
                 x0 += 16
             }
         }
+        Memory.keep(move scores)
     }
     Memory.keep_bytes(move keys)
     Memory.keep_bytes(move values)

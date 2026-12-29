@@ -92,23 +92,23 @@ priv fn work(job: Job, from_y: u64, mut part: [f32]) {
     let depth = job.size * job.size
     let k = job.c * depth
     for r in 0..rows { for o in 0..outs { std.slice.fill(mut part[(r * outs + o) * w..(r * outs + o + 1) * w], job.start(o)) } }
-    let panel = Vec.filled<Lane16>(std.num.min(KC, k), Lane16.zero())
+    let panel: [Lane16; 288] = [Lane16.zero(); 288]  // as long as KC says
     let p: u64 = 0
     while p < k {
         let n = std.num.min(KC, k - p)
         for r in 0..rows {
             let x: u64 = 0
             while x < w {
-                pack(job, from_y + r, x, p / depth, mut panel.slice_mut(0, n))
+                pack(job, from_y + r, x, p / depth, mut panel[0..n])
                 let a = job.layer.weight[p * 4..]
                 let to = r * outs * w + x
                 if x + 16 <= w {
-                    multiply(a, k * 4, outs, panel.view_of()[0..n], mut part[to..], w)
+                    multiply(a, k * 4, outs, panel[0..n], mut part[to..], w)
                 } else {
                     let o: u64 = 0
                     while o < outs {
                         let m = std.num.min(6, outs - o)
-                        narrow(a[o * k * 4..], k * 4, m, panel.view_of()[0..n], mut part[to + o * w..], w, w - x)
+                        narrow(a[o * k * 4..], k * 4, m, panel[0..n], mut part[to + o * w..], w, w - x)
                         o += m
                     }
                 }
@@ -141,6 +141,9 @@ priv fn Job.sheet(job: Job, p: Plan, part: u64) -> Sheet {
 /// Lanes for one row of the input.
 priv fn Plan.row(p: Plan) -> u64 { p.cut.parts() * p.across * p.lanes }
 
+/// Bytes to turn weights into 16 bits, for processors that want them so.
+priv fn Plan.room(p: Plan) -> u64 { if p.dot.lines() == 2 { p.cut.groups(0) * p.cut.size * SIDE * 8 } else { 0 } }
+
 /// Copies the inputs of one sheet, `span` for each of `n` channels, where they do not simply lie side
 /// by side: zeros surround the picture, and a stride skips columns.
 priv fn fetch(job: Job, row: [f32], w: u64, first: u64, n: u64, x0: u64, span: u64, mut to: [f32]) {
@@ -164,9 +167,9 @@ priv fn fetch(job: Job, row: [f32], w: u64, first: u64, n: u64, x0: u64, span: u
 }
 
 /// Turns one row of the input, `w` numbers for each channel, into sheets of bytes.
-priv fn prepare_row(job: Job, p: Plan, row: [f32], w: u64, mut to: [i32]) {
+priv fn prepare_row(job: Job, p: Plan, row: [f32], w: u64, mut to: [i32]) needs { Memory } {
     let pad = job.size / 2
-    let line = Vec.filled<f32>(p.cut.width(0) * p.span, 0.0)
+    let line = Memory.room(p.cut.width(0) * p.span)
     for part in 0..p.cut.parts() {
         let (first, n) = (part * p.cut.most(), p.cut.width(part))
         for j in 0..p.across {
@@ -180,18 +183,20 @@ priv fn prepare_row(job: Job, p: Plan, row: [f32], w: u64, mut to: [i32]) {
             }
         }
     }
+    Memory.keep(move line)
 }
 
 /// Turns row `y` of the input into sheets of bytes, each number `zoom` times side by side.
-priv fn prepare(job: Job, p: Plan, y: u64, mut to: [i32]) {
+priv fn prepare(job: Job, p: Plan, y: u64, mut to: [i32]) needs { Memory } {
     let row = job.xs[y * job.c * job.w..(y + 1) * job.c * job.w]
     if job.zoom == 1 {
         prepare_row(job, p, row, job.w, mut to)
         return
     }
-    let wide = Vec.filled<f32>(row.len() * job.zoom, 0.0)
+    let wide = Memory.room(row.len() * job.zoom)
     for i in 0..row.len() { for z in 0..job.zoom { wide[i * job.zoom + z] = row[i] } }
     prepare_row(job, p, wide, job.w * job.zoom, mut to)
+    Memory.keep(move wide)
 }
 
 /// Computes sixteen outputs, from `block * 16` on, for the rows from `from_y` on: bias, shift and sum.
@@ -290,8 +295,8 @@ priv fn conv_by_rows(job: Job, mut out: Tensor, act: Act) needs { std.tasks.Task
     let some = std.num.min(8, std.num.max(1, out.h / std.tasks.Tasks.width()))
     std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), some * row) { i, mut part =>
         let sheets = Memory.wholes(size * p.row())
-        let room = Vec.zeroed_u8(p.cut.groups(0) * size * SIDE * 8)
-        let line = Vec.filled<f32>(SIDE * wide, 0.0)
+        let room = Memory.bytes(p.room())
+        let line = Memory.room(SIDE * wide)
         let pad = size / 2
         let top = i * some * job.stride
         let next = if top < pad { 0 } else { (top - pad) / job.zoom }
@@ -315,6 +320,8 @@ priv fn conv_by_rows(job: Job, mut out: Tensor, act: Act) needs { std.tasks.Task
         }
         finish(job, i * some * row, mut part, act)
         Memory.keep_wholes(move sheets)
+        Memory.keep_bytes(move room)
+        Memory.keep(move line)
     }
 }
 
@@ -343,13 +350,14 @@ priv fn conv_by_tiles(job: Job, mut out: Tensor, act: Act) needs { std.tasks.Tas
     let tile = some * rows * SIDE * wide
     let tiles = Memory.room(bands * columns * tile)
     std.tasks.par_for_chunks_mut(mut tiles.slice_mut(0, bands * columns * tile), tile) { i, mut part =>
-        let room = Vec.zeroed_u8(p.cut.groups(0) * size * SIDE * 8)
+        let room = Memory.bytes(p.room())
         let from_y = i / columns * rows
         let tall = std.num.min(rows, h - from_y)
         for b in 0..std.num.min(some, blocks - i % columns * some) {
             let to = b * rows * SIDE * wide
             press(job, p, sheets, job.h, i % columns * some + b, from_y, mut part[to..to + tall * SIDE * wide], wide, mut room)
         }
+        Memory.keep_bytes(move room)
     }
     Memory.keep_wholes(move sheets)
     let row = outs * w

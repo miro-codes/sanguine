@@ -87,7 +87,7 @@ Pass `recipe.line()` to `picture.png`, and `sanguine --check` can check the file
 
 ## Building blocks for your own models
 
-SDXS is 200 lines on top of these functions ([sdxs.blood](../src/sdxs.blood)). They are made for models that work on
+SDXS is 250 lines on top of these functions ([sdxs.blood](../src/sdxs.blood)). They are made for models that work on
 pictures and text, and they all keep the promise that the result is the same on every computer.
 
 A `Tensor` has channels, rows and columns: `x.at(c, y, x)`. A sentence is a tensor with a single row. A `Layer` holds the

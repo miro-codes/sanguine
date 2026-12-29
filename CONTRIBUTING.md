@@ -46,6 +46,7 @@ without it.
 | `web/` | the door for JavaScript |
 | `examples/` | small programs that use the library |
 | `gallery/` | pictures with their recipes inside, which the tests draw again |
+| `compare/` | the times in the README, and the same picture with PyTorch |
 | `docs/`, `assets/` | explanations, logo and banner |
 
 ## Style

@@ -38,9 +38,15 @@ jobs:
       - name: Sanguine
         run: |
           program=sanguine; if [ "$RUNNER_OS" = Windows ]; then program=sanguine.exe; fi
-          # The same choice as in the installers.
+          # The program that the installers choose, built the same way as for a release.
           if [ ${{ steps.blood.outputs.avx512 }} = yes ]; then export BLOOD_CPU=cascadelake; fi
-          blood build app.main --lto thin -o "$program"
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) target=x86_64-unknown-linux-musl ;;
+            Linux-ARM64) target=aarch64-unknown-linux-musl ;;
+            macOS-*) target=aarch64-apple-darwin ;;
+            *) target=x86_64-pc-windows-msvc ;;
+          esac
+          blood build app.main --lto thin --target $target -o "$program"
           ./sanguine --speed | tee sanguine.txt
       - name: PyTorch
         run: python compare/pytorch.py | tee pytorch.txt
