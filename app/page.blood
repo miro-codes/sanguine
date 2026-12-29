@@ -1,0 +1,287 @@
+namespace app
+
+/// The page of the paint program. All of it is here, so that it needs nothing from the internet.
+const PAINTER: str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sanguine</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3CclipPath id='d'%3E%3Cpath d='M256 18C263 18 269 22 273 29C318 108 432 214 432 330A176 176 0 0 1 80 330C80 214 194 108 239 29C243 22 249 18 256 18Z'/%3E%3C/clipPath%3E%3Cg clip-path='url(%23d)'%3E%3Cpath fill='%23C8412E' d='M64 0H448V512H64Z'/%3E%3Ccircle cx='322' cy='238' r='43' fill='%23FCEBD2'/%3E%3Cpath fill='%238E2519' d='M0 482L182 266Q198 247 214 266L304 374L338 336Q350 323 362 336L512 500V512H0Z'/%3E%3Cpath fill='%23631810' d='M64 512V436C130 398 196 402 268 430C336 456 396 448 448 420V512Z'/%3E%3C/g%3E%3C/svg%3E">
+<style>
+:root { --chalk: #C8412E; --press: #A93424; --ink: #2B1A16; --soft: #75594F; --ground: #F4E3CB; --card: #FFF8EC; --line: #DCC3A5; --wait: #EBD7BB; color-scheme: light }
+@media (prefers-color-scheme: dark) { :root { --chalk: #D9553F; --press: #B8412D; --ink: #FCEBD2; --soft: #C4A68F; --ground: #1E1310; --card: #2B1C17; --line: #4C332A; --wait: #3A2720; color-scheme: dark } }
+* { box-sizing: border-box; margin: 0 }
+html, body { height: 100% }
+body { display: grid; grid-template-rows: auto auto 1fr auto; gap: 12px; padding: 14px 18px; background: var(--ground); color: var(--ink); font: 15px/1.4 "Segoe UI", system-ui, sans-serif; user-select: none }
+#top { display: grid; grid-template-columns: auto 1fr auto; gap: 14px; align-items: center }
+h1 { font: bold 24px/1 Charter, "Bitstream Charter", Cambria, Georgia, serif }
+input, select, button { font: inherit; color: inherit }
+#sentence { width: 100%; height: 42px; padding: 0 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); font-size: 17px; user-select: text }
+button { height: 36px; padding: 0 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); cursor: pointer; white-space: nowrap }
+button:hover:not(:disabled) { border-color: var(--chalk) }
+button:active:not(:disabled) { background: var(--wait) }
+button:disabled { opacity: .45; cursor: default }
+button[aria-pressed=true] { background: var(--ink); border-color: var(--ink); color: var(--card) }
+#save { height: 42px; padding: 0 22px; background: var(--chalk); border-color: var(--chalk); color: #FFF8EC; font-weight: 600 }
+#save:hover:not(:disabled), #save:active:not(:disabled) { background: var(--press) }
+:focus-visible { outline: 2px solid var(--chalk); outline-offset: 2px }
+#tools { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center }
+.group { display: flex; gap: 6px; align-items: center }
+label { display: flex; gap: 8px; align-items: center; color: var(--soft) }
+input[type=range] { width: 84px; accent-color: var(--chalk) }
+select { height: 36px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card) }
+output { min-width: 2.2em; color: var(--ink); font-variant-numeric: tabular-nums }
+main { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; min-height: 0 }
+.side { position: relative; min-width: 0; min-height: 0; display: grid; place-items: center }
+.sheet { position: absolute; border-radius: 6px; box-shadow: 0 0 0 1px var(--line), 0 6px 22px rgba(43, 26, 22, .16); background: #fff }
+#paper { touch-action: none; cursor: crosshair }
+#picture { background: var(--wait); object-fit: contain; user-select: auto }
+#hint { position: absolute; max-width: 60%; text-align: center; color: #A08C80; pointer-events: none; font-size: 17px }
+#state { min-height: 21px; color: var(--soft); user-select: text; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+#state.bad { color: var(--chalk); font-weight: 600 }
+@media (max-width: 760px) { main { grid-template-columns: none; grid-template-rows: 1fr 1fr } #top { grid-template-columns: 1fr auto } h1 { display: none } }
+</style>
+</head>
+<body>
+<div id="top"><h1>Sanguine</h1><input id="sentence" autocomplete="off" spellcheck="false" maxlength="600"><button id="save" disabled></button></div>
+<div id="tools">
+<div class="group"><button id="pen" aria-pressed="true"></button><button id="rubber" aria-pressed="false"></button></div>
+<label><span id="width-name"></span><input id="width" type="range" min="2" max="32" value="8"></label>
+<div class="group"><button id="undo" disabled></button><button id="redo" disabled></button><button id="clear" disabled></button></div>
+<label><span id="strength-name"></span><input id="strength" type="range" min="0" max="100" step="5" value="80"><output id="strength-value">80</output></label>
+<div class="group"><button id="other"></button></div>
+<label><span id="size-name"></span><select id="size"><option>512x512</option><option>768x512</option><option>512x768</option><option>640x640</option><option>768x768</option></select></label>
+<div class="group"><button id="open"></button><input id="file" type="file" accept=".png,.svg" hidden></div>
+</div>
+<main>
+<div class="side" id="left"><canvas id="paper" class="sheet" width="512" height="512"></canvas><div id="hint"></div></div>
+<div class="side" id="right"><img id="picture" class="sheet" alt=""></div>
+</main>
+<div id="state" role="status"></div>
+<script>
+"use strict"
+const words = {
+  en: { sentence: "What do you want to see? In English, please", first: "a cozy cottage in a meadow, oil painting", save: "Save", pen: "Pen", rubber: "Eraser", width: "Width", undo: "Undo", redo: "Redo", clear: "Clear", strength: "Follow the sketch", other: "New variant", size: "Size", open: "Open", hint: "Draw here, and the picture follows your lines", paper: "Your sketch", picture: "The picture", drawing: "Drawing ...", ready: s => `Done in ${s} s`, saved: f => `Saved: ${f}`, gone: "Sanguine has ended. Please start it again.", long: "The sentence is long, and its end does not count.", empty: "Write at the top what you want to see." },
+  de: { sentence: "Was möchtest du sehen? Bitte auf Englisch", first: "a cozy cottage in a meadow, oil painting", save: "Speichern", pen: "Stift", rubber: "Radierer", width: "Breite", undo: "Rückgängig", redo: "Wiederholen", clear: "Leeren", strength: "Skizze folgen", other: "Neue Variante", size: "Größe", open: "Öffnen", hint: "Zeichne hier, und das Bild folgt deinen Linien", paper: "Deine Skizze", picture: "Das Bild", drawing: "Male ...", ready: s => `Fertig in ${s} s`, saved: f => `Gespeichert: ${f}`, gone: "Sanguine ist beendet. Bitte starte es neu.", long: "Der Satz ist lang, sein Ende zählt nicht mehr.", empty: "Schreib oben hinein, was du sehen möchtest." }
+}
+const language = navigator.language.startsWith("de") ? "de" : "en"
+const say = words[language]
+const $ = id => document.getElementById(id)
+document.documentElement.lang = language
+for (const id of ["save", "pen", "rubber", "undo", "redo", "clear", "other", "open"]) $(id).textContent = say[id]
+for (const id of ["width", "strength", "size"]) $(id + "-name").textContent = say[id]
+$("sentence").placeholder = say.sentence
+$("sentence").setAttribute("aria-label", say.sentence)
+$("sentence").value = say.first
+$("hint").textContent = say.hint
+$("paper").setAttribute("aria-label", say.paper)
+$("picture").alt = say.picture
+
+const paper = $("paper")
+let ink = paper.getContext("2d", { willReadFrequently: true })
+let seed = String(Math.floor(Math.random() * 1000000))
+let tool = "pen", down = false, last = null
+let past = [], future = []
+let recipe = "", whole = false
+
+function tell(text, bad) { $("state").textContent = text; $("state").className = bad ? "bad" : "" }
+function wipe() { ink.fillStyle = "#fff"; ink.fillRect(0, 0, paper.width, paper.height) }
+function blank() {
+  const all = new Uint32Array(ink.getImageData(0, 0, paper.width, paper.height).data.buffer)
+  return all.every(p => p === 0xffffffff)
+}
+function buttons() {
+  $("undo").disabled = !past.length
+  $("redo").disabled = !future.length
+  const nothing = blank()
+  $("clear").disabled = nothing
+  $("hint").hidden = !nothing || down
+}
+
+// Both sheets as large as their side allows, in the shape of the picture.
+function fit() {
+  for (const [side, sheet] of [["left", "paper"], ["right", "picture"]]) {
+    const box = $(side).getBoundingClientRect()
+    const scale = Math.min(box.width / paper.width, box.height / paper.height)
+    $(sheet).style.width = Math.floor(paper.width * scale) - 4 + "px"
+    $(sheet).style.height = Math.floor(paper.height * scale) - 4 + "px"
+  }
+}
+new ResizeObserver(fit).observe(document.querySelector("main"))
+
+// One picture at a time. Whatever changes in the meantime is in the next one, so the picture always
+// catches up and never lags behind by more than one. While the pen is down, small pictures are quick
+// enough to follow it. The full one comes when it lifts.
+let wish = 0, shown = 0, busy = false, quick = false
+function changed(small) { wish++; quick = !!small; whole = false; $("save").disabled = true; pump() }
+async function pump() {
+  if (busy) return
+  busy = true
+  while (shown !== wish || !(whole || quick)) {
+    const now = wish, small = quick
+    const sentence = $("sentence").value.trim()
+    if (!sentence) { tell(say.empty); shown = now; break }
+    const half = small && paper.width % 128 === 0 && paper.height % 128 === 0 ? 2 : 1
+    const about = { sentence, seed: 0, size: `${paper.width / half}x${paper.height / half}`, strength: +$("strength").value }
+    if (!blank()) about.sketch = paper.toDataURL("image/png").split(",")[1]
+    if (!small) tell(say.drawing)
+    try {
+      // The seed goes in by hand: it can be larger than the numbers of this page.
+      const got = await ask("/draw", JSON.stringify(about).replace('"seed":0', `"seed":${seed}`))
+      $("picture").src = "data:image/png;base64," + got.picture
+      shown = now
+      if (!small && now === wish) {
+        recipe = got.recipe
+        whole = true
+        $("save").disabled = false
+        tell(got.pieces > got.room ? say.long : say.ready((got.milliseconds / 1000).toLocaleString(language, { maximumFractionDigits: 1, minimumFractionDigits: 1 })))
+      }
+    } catch (e) { tell(e.message, true); shown = now; break }
+  }
+  busy = false
+}
+async function ask(path, body) {
+  let answer
+  try { answer = await fetch(path, { method: "POST", body }) } catch { throw new Error(say.gone) }
+  if (!answer.ok) throw new Error(await answer.text())
+  return answer.json()
+}
+
+// The pen.
+function place(e) {
+  const box = paper.getBoundingClientRect()
+  return [(e.clientX - box.left) * paper.width / box.width, (e.clientY - box.top) * paper.height / box.height]
+}
+function stroke(to) {
+  ink.strokeStyle = tool === "pen" ? "#000" : "#fff"
+  ink.lineWidth = +$("width").value * (tool === "pen" ? 1 : 3)
+  ink.lineCap = ink.lineJoin = "round"
+  ink.beginPath()
+  ink.moveTo(...last)
+  ink.lineTo(...to)
+  ink.stroke()
+  last = to
+}
+function keep() { past.push(ink.getImageData(0, 0, paper.width, paper.height)); if (past.length > 60) past.shift(); future = [] }
+paper.addEventListener("pointerdown", e => {
+  if (e.button !== 0 || down) return
+  e.preventDefault()
+  document.activeElement.blur()
+  try { paper.setPointerCapture(e.pointerId) } catch {}
+  keep()
+  down = true
+  last = place(e)
+  stroke(last)
+  buttons()
+  changed(true)
+})
+paper.addEventListener("pointermove", e => {
+  if (!down) return
+  const steps = e.getCoalescedEvents ? e.getCoalescedEvents() : []
+  for (const s of steps.length ? steps : [e]) stroke(place(s))
+  changed(true)
+})
+for (const end of ["pointerup", "pointercancel"]) paper.addEventListener(end, () => {
+  if (!down) return
+  down = false
+  buttons()
+  changed()
+})
+
+function restore(from, to) {
+  if (!from.length || down) return
+  to.push(ink.getImageData(0, 0, paper.width, paper.height))
+  const old = from.pop()
+  if (old.width !== paper.width || old.height !== paper.height) resize(old.width, old.height)
+  ink.putImageData(old, 0, 0)
+  buttons()
+  changed()
+}
+function resize(width, height) {
+  paper.width = width
+  paper.height = height
+  const size = `${width}x${height}`
+  if (![...$("size").options].some(o => o.value === size)) $("size").add(new Option(size))
+  $("size").value = size
+  wipe()
+  fit()
+}
+function choose(name) { tool = name; for (const t of ["pen", "rubber"]) $(t).setAttribute("aria-pressed", t === name) }
+$("pen").onclick = () => choose("pen")
+$("rubber").onclick = () => choose("rubber")
+$("undo").onclick = () => restore(past, future)
+$("redo").onclick = () => restore(future, past)
+$("clear").onclick = () => { keep(); wipe(); buttons(); changed() }
+$("other").onclick = () => { seed = String(Math.floor(Math.random() * 1000000)); changed() }
+$("strength").oninput = () => { $("strength-value").textContent = $("strength").value; changed(true) }
+$("strength").onchange = () => changed()
+$("size").onchange = () => {
+  const old = document.createElement("canvas")
+  old.width = paper.width
+  old.height = paper.height
+  old.getContext("2d").drawImage(paper, 0, 0)
+  keep()
+  const [width, height] = $("size").value.split("x").map(Number)
+  resize(width, height)
+  const scale = Math.min(width / old.width, height / old.height)
+  const [w, h] = [old.width * scale, old.height * scale]
+  ink.drawImage(old, (width - w) / 2, (height - h) / 2, w, h)
+  buttons()
+  changed()
+}
+let typing = 0
+$("sentence").oninput = () => { clearTimeout(typing); typing = setTimeout(changed, 350) }
+$("sentence").onkeydown = e => { if (e.key === "Enter") { clearTimeout(typing); changed() } }
+addEventListener("keydown", e => {
+  if (!(e.ctrlKey || e.metaKey) || e.target === $("sentence")) return
+  const key = e.key.toLowerCase()
+  if (key === "z" && !e.shiftKey) { e.preventDefault(); $("undo").click() }
+  if (key === "y" || (key === "z" && e.shiftKey)) { e.preventDefault(); $("redo").click() }
+  if (key === "s") { e.preventDefault(); $("save").click() }
+})
+$("save").onclick = async () => {
+  try { tell(say.saved((await ask("/save", JSON.stringify({ recipe }))).file)) } catch (e) { tell(e.message, true) }
+}
+
+// A picture of Sanguine brings its sentence, seed and sketch along. Anything else is a sketch.
+async function open(file) {
+  try {
+    const got = await ask("/open", file)
+    keep()
+    if (got.size) {
+      resize(...got.size.split("x").map(Number))
+      $("sentence").value = got.sentence
+      seed = got.seed
+      $("strength").value = got.strength
+      $("strength-value").textContent = got.strength
+    }
+    wipe()
+    if (got.sketch) {
+      const sketch = new Image()
+      sketch.src = "data:image/png;base64," + got.sketch
+      await sketch.decode()
+      const scale = Math.min(paper.width / sketch.width, paper.height / sketch.height)
+      const [w, h] = [sketch.width * scale, sketch.height * scale]
+      ink.drawImage(sketch, (paper.width - w) / 2, (paper.height - h) / 2, w, h)
+    }
+    buttons()
+    changed()
+  } catch (e) { tell(e.message, true) }
+}
+$("open").onclick = () => $("file").click()
+$("file").onchange = () => { if ($("file").files[0]) open($("file").files[0]); $("file").value = "" }
+addEventListener("dragover", e => e.preventDefault())
+addEventListener("drop", e => { e.preventDefault(); if (e.dataTransfer.files[0]) open(e.dataTransfer.files[0]) })
+
+// As long as this line is open, Sanguine knows that somebody is here.
+const here = new EventSource("/here")
+here.onerror = () => { if (here.readyState !== 1) setTimeout(() => { if (here.readyState !== 1) tell(say.gone, true) }, 5000) }
+
+wipe()
+fit()
+buttons()
+changed()
+</script>
+</body>
+</html>"##

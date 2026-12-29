@@ -1,14 +1,21 @@
 namespace sanguine
 
+/// The part of a recipe about a sketch: which one it was, and how closely to follow it.
+pub struct Follow { pub ink: str, pub strength: u64 }
+
 /// Everything that decides a picture, in one line of text. Whoever has the line has the picture.
 ///
 /// The number after `sanguine` is the version. It goes up whenever the same line would give a
 /// different picture, so an old line never quietly draws something new.
-pub struct Recipe { pub sentence: str, pub canvas: Canvas }
+///
+/// A sketch does not fit into a line. The recipe names its fingerprint, and the PNG file has the sketch.
+pub struct Recipe { pub sentence: str, pub canvas: Canvas, pub follow: Option<Follow> = .None }
 
-/// The line to pass on, such as `sanguine1 seed=42 512x512 a red fox in the snow`.
+/// The line to pass on, such as `sanguine1 seed=42 512x512 a red fox in the snow`, or with a sketch
+/// `sanguine1-sketch seed=42 512x512 ink=0123456789abcdef strength=80 a red fox in the snow`.
 pub fn Recipe.line(r: Recipe) -> str {
-    "sanguine1 seed=${r.canvas.seed} ${r.canvas.width}x${r.canvas.height} ${r.sentence}"
+    let c = r.canvas
+    if r.follow is .Some(f) { "sanguine1-sketch seed=${c.seed} ${c.width}x${c.height} ink=${f.ink} strength=${f.strength} ${r.sentence}" } else { "sanguine1 seed=${c.seed} ${c.width}x${c.height} ${r.sentence}" }
 }
 
 /// Takes a run of digits off `s`, starting at `at`. A number too large for 64 bits is none.
@@ -36,19 +43,36 @@ pub fn read_size(s: str) -> Option<(u64, u64)> {
     if at == s.len() { .Some((width, height)) } else { .None }
 }
 
+/// The next word of a line, up to a space or the end. `at` moves behind the space.
+priv fn word_at(line: str, mut at: u64) -> str {
+    let start = std.num.min(at, line.len())
+    let end = std.bytes.find_byte(line, start, line.len(), ' ')
+    at = end + 1
+    line[start..end].clone()
+}
+
 /// Reads such a line back. Anything else is not a recipe, just a sentence.
 pub fn Recipe.read(line: str) -> Option<Recipe> {
-    let head = "sanguine1 seed="
-    if !line.starts_with(head) { return .None }
-    let at = head.len()
-    let seed = number_at(line, mut at)?
-    if !line[at..].starts_with(" ") { return .None }
-    at += 1
-    let bytes: [u8] = line
-    let end = std.bytes.find_byte(bytes, at, line.len(), ' ')
-    let (width, height) = read_size(line[at..end])?
-    let sentence = if end < line.len() { line[end + 1..].clone() } else { "" }
-    .Some(Recipe { sentence, canvas: Canvas { seed, width, height } })
+    let at: u64 = 0
+    let head = word_at(line, mut at)
+    if head != "sanguine1" && head != "sanguine1-sketch" { return .None }
+    let word = word_at(line, mut at)
+    let digits: u64 = 5
+    if !word.starts_with("seed=") { return .None }
+    let seed = number_at(word, mut digits)?
+    if digits != word.len() { return .None }
+    let (width, height) = read_size(word_at(line, mut at))?
+    let follow = Option<Follow>.None
+    if head != "sanguine1" {
+        let (ink, strong) = (word_at(line, mut at), word_at(line, mut at))
+        if !ink.starts_with("ink=") || !strong.starts_with("strength=") { return .None }
+        let after: u64 = 9
+        let strength = number_at(strong, mut after)?
+        if after != strong.len() || strength > 100 { return .None }
+        follow = .Some(Follow { ink: ink[4..].clone(), strength })
+    }
+    let sentence = if at < line.len() { line[at..].clone() } else { "" }
+    .Some(Recipe { sentence, canvas: Canvas { seed, width, height }, follow })
 }
 
 test "a recipe line reads back as the same recipe" {
@@ -59,8 +83,15 @@ test "a recipe line reads back as the same recipe" {
     let .Some(back) = Recipe.read(r.line()) else { assert false }
     assert back.canvas.seed == r.canvas.seed && back.canvas.width == 768 && back.canvas.height == 512
     assert back.sentence == r.sentence
+    let drawn = Recipe { sentence: " a  fox ", canvas: r.canvas, follow: .Some(Follow { ink: "0123456789abcdef", strength: 80 }) }
+    let .Some(again) = Recipe.read(drawn.line()) else { assert false }
+    let .Some(f) = again.follow else { assert false }
+    assert again.sentence == " a  fox " && f.ink == "0123456789abcdef" && f.strength == 80 && again.line() == drawn.line()
+    let .Some(bare) = Recipe.read("sanguine1 seed=1 512x512") else { assert false }
+    assert bare.sentence == "" && bare.follow is .None
     let wrong = [
-        "a red fox", "sanguine1 seed= 512x512 a", "sanguine1 seed=1 512 a", "sanguine1 seed=1 512x512a fox",
+        "sanguine1", "sanguine1 seed=1", "sanguine1-sketch seed=1 512x512 a fox", "sanguine1-sketch seed=1 512x512 ink=0 strength=101 a",
+        "sanguine1-sketch seed=1 512x512 ink=0 strength= a", "a red fox", "sanguine1 seed= 512x512 a", "sanguine1 seed=1 512 a", "sanguine1 seed=1 512x512a fox",
         "sanguine2 seed=1 512x512 a", "sanguine1 seed=99999999999999999999 512x512 a",
     ]
     for line in wrong { assert Recipe.read(line) is .None }

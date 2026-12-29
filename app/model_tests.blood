@@ -69,3 +69,27 @@ test "a whole picture has the same fingerprint as on every other computer" {
         assert picture.fingerprint() == "80e7ebd85ad2b407"
     }
 }
+
+@tag("slow")
+test "a picture from a sketch has the same fingerprint as on every other computer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let (path, extra) = (std.path.join(home()?, MODEL), std.path.join(home()?, GUIDE))
+        if !std.sys.Fs.exists(path)? || !std.sys.Fs.exists(extra)? { std.test.skip("no sketch model yet") }
+        let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        defer close(move file)
+        let model = sanguine.Model.open(file.view_of())?
+        let more = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(extra))?
+        defer close(move more)
+        let guide = sanguine.Guide.open(more.view_of())?
+        let sketch = sanguine.Sketch.new(128, 64)
+        sketch.svg("<circle cx='64' cy='32' r='20' stroke-width='3'/>")?
+        assert sketch.fingerprint() == "e343bc02b44f56dc"
+        let on = sanguine.Canvas { seed: 7, width: 128, height: 64 }
+        let words = model.read("a red fox sitting in a snowy forest")?
+        let picture = model.trace(words, guide, sketch, 80, on)?
+        assert picture.fingerprint() == "f08b22a0753d5dce"
+        // Without any strength, or without any lines, the sketch has no say.
+        assert model.trace(words, guide, sketch, 0, on)?.fingerprint() == "80e7ebd85ad2b407"
+        assert model.trace(words, guide, sanguine.Sketch.new(128, 64), 80, on)?.fingerprint() == "80e7ebd85ad2b407"
+    }
+}

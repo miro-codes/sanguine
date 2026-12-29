@@ -43,22 +43,32 @@ pub fn Canvas.check(on: Canvas) fails { Problem } {
 
 const TEXT: u64 = 768
 
+/// How many pieces a sentence has. The model reads the first 75, and the rest changes nothing.
+pub fn Model.pieces(m: Model, sentence: str) -> u64 { m.vocabulary.pieces(sentence).len() }
+
 /// What a sentence means to the model: 768 channels for each of 77 words, in one row.
 /// Blend two of these and you get a picture between two sentences. The last three places are padding.
 pub fn Model.read(m: Model, sentence: str) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
     provide { Memory.Shelf } { understand(m.parts, m.vocabulary.tokens(sentence))? }
 }
 
-/// From a meaning to a picture. The seed picks the noise that the picture is hidden in.
-pub fn Model.paint(m: Model, meaning: Tensor, on: Canvas = Canvas {}) -> Picture needs { std.tasks.Tasks } fails { Problem } {
-    on.check()?
+/// The only step this model takes, the noisiest of the thousand it was trained on.
+const LAST: u64 = 999
+
+/// The noise to start from, and the same noise as loud as the U-Net expects it.
+priv fn canvas(on: Canvas) -> (Tensor, Tensor) {
     let start = noise(4, on.height / 8, on.width / 8, on.seed)
     let sigma = loudness()
     let level = 1.0 / (sigma * sigma + 1.0).sqrt()
     let x = start.clone()
     for i in 0..x.data.len() { x.data[i] = start.data[i] * sigma * level }
-    let found = provide { Memory.Shelf } { find_noise(m.parts, x, meaning, 999)? }
-    // What is left once the noise is taken away.
+    (start, x)
+}
+
+/// Takes the noise away that the U-Net has found, and turns what is left into colors.
+fn Model.reveal(m: Model, start: Tensor, found: Tensor, on: Canvas) -> Picture needs { std.tasks.Tasks } fails { Problem } {
+    let sigma = loudness()
+    let x = start.clone()
     for i in 0..x.data.len() { x.data[i] = start.data[i] * sigma - sigma * found.data[i] }
     let color = provide { Memory.Shelf } { decode(m.parts, x)? }
     let rgb = Vec.with_capacity<u8>(3 * color.h * color.w)
@@ -66,6 +76,14 @@ pub fn Model.paint(m: Model, meaning: Tensor, on: Canvas = Canvas {}) -> Picture
         rgb.push(std.num.clamp(color.at(c, y, x) * 255.0 + 0.5, 0.0, 255.0).to_u8())
     } } }
     Picture { width: on.width, height: on.height, rgb }
+}
+
+/// From a meaning to a picture. The seed picks the noise that the picture is hidden in.
+pub fn Model.paint(m: Model, meaning: Tensor, on: Canvas = Canvas {}) -> Picture needs { std.tasks.Tasks } fails { Problem } {
+    on.check()?
+    let (start, x) = canvas(on)
+    let found = provide { Memory.Shelf } { find_noise(m.parts, x, meaning, LAST, .None)? }
+    m.reveal(start, found, on)?
 }
 
 /// `conv` on an input that nobody needs afterwards. The next layer can have its memory.
@@ -167,20 +185,20 @@ priv fn transformer(w: Weights, name: str, move x: Tensor, words: Tensor) -> Ten
 }
 
 /// The step number as 320 waves, passed through two layers.
-priv fn step_signal(w: Weights, step: u64) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
+priv fn step_signal(w: Weights, part: str, step: u64) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
     let waves = Tensor.zeros(320, 1, 1)
     for i in 0..160 {
         let angle = step.to_f64() * std.f64.exp(-9.210340371976184 * i.to_f64() / 160.0)
         waves.data[i] = std.f64.cos(angle).to_f32()
         waves.data[160 + i] = std.f64.sin(angle).to_f32()
     }
-    let a = conv(waves, w.layer("unet.time_embedding.linear_1", 320 * 1280, 1280)?, 1280, act: .Silu)
-    conv(a, w.layer("unet.time_embedding.linear_2", 1280 * 1280, 1280)?, 1280, act: .Silu)
+    let a = conv(waves, w.layer("$part.time_embedding.linear_1", 320 * 1280, 1280)?, 1280, act: .Silu)
+    conv(a, w.layer("$part.time_embedding.linear_2", 1280 * 1280, 1280)?, 1280, act: .Silu)
 }
 
-/// Points out the noise in `x`, guided by the words.
-priv fn find_noise(w: Weights, x: Tensor, words: Tensor, step: u64) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
-    let t = step_signal(w, step)?
+/// Points out the noise in `x`, guided by the words, and by the hints from a sketch if there is one.
+priv fn find_noise(w: Weights, x: Tensor, words: Tensor, step: u64, hints: Option<Hints>) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
+    let t = step_signal(w, "unet", step)?
     // Down: 320 channels at full size, 640 at half, 1280 at a quarter.
     let s0 = conv(x, w.layer("unet.conv_in", 320 * x.c * 9, 320)?, 320, window: 3)
     let s1 = residual(w, "unet.down_blocks.0.resnets.0", s0, t, 320)?
@@ -189,7 +207,17 @@ priv fn find_noise(w: Weights, x: Tensor, words: Tensor, step: u64) -> Tensor ne
     let s4 = conv(s3, w.layer("unet.down_blocks.1.downsamplers.0.conv", 640 * 640 * 9, 640)?, 640, window: 3, stride: 2)
     let s5 = transformer(w, "unet.down_blocks.2.attentions.0", residual(w, "unet.down_blocks.2.resnets.0", s4, t, 1280)?, words)?
     // Up again, each step reminded of what the way down saw.
-    let h = remind(w, "unet.up_blocks.0.resnets.0", s5.clone(), move s5, t, 1280)?
+    let h = s5.clone()
+    if hints is .Some(told) {
+        add(mut s0, told.saw[0])
+        add(mut s1, told.saw[1])
+        add(mut s2, told.saw[2])
+        add(mut s3, told.saw[3])
+        add(mut s4, told.saw[4])
+        add(mut s5, told.saw[5])
+        add(mut h, told.deep)
+    }
+    h = remind(w, "unet.up_blocks.0.resnets.0", move h, move s5, t, 1280)?
     h = transformer(w, "unet.up_blocks.0.attentions.0", move h, words)?
     h = remind(w, "unet.up_blocks.0.resnets.1", move h, move s4, t, 1280)?
     h = transformer(w, "unet.up_blocks.0.attentions.1", move h, words)?

@@ -1,0 +1,90 @@
+namespace sanguine
+
+// SDXS-512-DreamShaper-Sketch: a second model that looks at a drawing. It is a copy of the way down of
+// the U-Net, trained once more on drawings. What it finds is added to what the U-Net remembers from
+// its own way down, and so the picture follows the lines.
+
+/// The model that follows a sketch, ready to use next to a `Model`. It borrows the bytes of its file.
+pub struct Guide { parts: Weights }
+
+/// Opens the bytes of a guide file, as `Shrinker` writes it.
+pub fn Guide.open(file: [u8]) -> Guide from { file } fails { Problem } {
+    let parts = Weights.open(file)?
+    let _ = parts.place("sketch.conv_in.weight")?
+    Guide { parts }
+}
+
+/// What to add to the six memories of the way down, and to the picture at the turning point.
+priv struct Hints { saw: Vec<Tensor>, deep: Tensor }
+
+/// One hint, as strong as asked for.
+priv fn hint(w: Weights, name: str, x: Tensor, strength: f32) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
+    let out = linear(x, w.layer(name, x.c * x.c, x.c)?, x.c)
+    for i in 0..out.data.len() { out.data[i] = out.data[i] * strength }
+    out
+}
+
+/// The drawing at an eighth of its size, as 320 channels that say where which kind of line is.
+priv fn lines(w: Weights, sketch: Sketch) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
+    let h = Tensor.zeros(3, sketch.height, sketch.width)
+    for y in 0..sketch.height { for x in 0..sketch.width {
+        let ink = sketch.ink[y * sketch.width + x].to_f32() / 255.0
+        for c in 0..3 { h.data[(y * 3 + c) * sketch.width + x] = ink }
+    } }
+    let name = "sketch.controlnet_cond_embedding"
+    h = onward(move h, w.layer("$name.conv_in", 3 * 16 * 9, 16)?, 16, window: 3, act: .Silu)
+    let at: u64 = 0
+    for (from, to) in [(16u64, 32u64), (32u64, 96u64), (96u64, 256u64)] {
+        h = onward(move h, w.layer("$name.blocks.$at", from * from * 9, from)?, from, window: 3, act: .Silu)
+        h = onward(move h, w.layer("$name.blocks.${at + 1}", from * to * 9, to)?, to, window: 3, stride: 2, act: .Silu)
+        at += 2
+    }
+    onward(move h, w.layer("$name.conv_out", 256 * 320 * 9, 320)?, 320, window: 3)
+}
+
+/// Looks at the drawing, the noise `x` and the words, and tells the U-Net what to watch out for.
+priv fn hints(w: Weights, x: Tensor, words: Tensor, sketch: Sketch, strength: f32, step: u64) -> Hints needs { std.tasks.Tasks, Memory } fails { Problem } {
+    let t = step_signal(w, "sketch", step)?
+    let s0 = conv(x, w.layer("sketch.conv_in", 320 * x.c * 9, 320)?, 320, window: 3)
+    join(mut s0, lines(w, sketch)?)
+    let s1 = residual(w, "sketch.down_blocks.0.resnets.0", s0, t, 320)?
+    let s2 = conv(s1, w.layer("sketch.down_blocks.0.downsamplers.0.conv", 320 * 320 * 9, 320)?, 320, window: 3, stride: 2)
+    let s3 = transformer(w, "sketch.down_blocks.1.attentions.0", residual(w, "sketch.down_blocks.1.resnets.0", s2, t, 640)?, words)?
+    let s4 = conv(s3, w.layer("sketch.down_blocks.1.downsamplers.0.conv", 640 * 640 * 9, 640)?, 640, window: 3, stride: 2)
+    let s5 = transformer(w, "sketch.down_blocks.2.attentions.0", residual(w, "sketch.down_blocks.2.resnets.0", s4, t, 1280)?, words)?
+    let m = transformer(w, "sketch.mid_block.attentions.0", residual(w, "sketch.mid_block.resnets.0", s5, t, 1280)?, words)?
+    let end = residual(w, "sketch.mid_block.resnets.1", m, t, 1280)?
+    m.done()
+    let deep = hint(w, "sketch.controlnet_mid_block", end, strength)?
+    end.done()
+    let saw = Vec.new<Tensor>()
+    let i: u64 = 0
+    let all = Vec.new<Tensor>()
+    all.push(move s0)
+    all.push(move s1)
+    all.push(move s2)
+    all.push(move s3)
+    all.push(move s4)
+    all.push(move s5)
+    for s in move all {
+        saw.push(hint(w, "sketch.controlnet_down_blocks.$i", s, strength)?)
+        s.done()
+        i += 1
+    }
+    Hints { saw, deep }
+}
+
+/// Like `paint`, but the picture follows the lines of a sketch of the same size. `strength` goes from 0,
+/// where the lines do not matter, to 100. The authors of the model use 80. An empty sketch asks for nothing.
+pub fn Model.trace(m: Model, meaning: Tensor, guide: Guide, sketch: Sketch, strength: u64, on: Canvas = Canvas {}) -> Picture needs { std.tasks.Tasks } fails { Problem } {
+    on.check()?
+    if sketch.width != on.width || sketch.height != on.height { fail Problem { what: "the sketch and the picture must have the same size" } }
+    if strength > 100 { fail Problem { what: "the strength of a sketch goes from 0 to 100" } }
+    if strength == 0 || sketch.is_blank() { return m.paint(meaning, on)? }
+    let (start, x) = canvas(on)
+    let found = provide { Memory.Shelf } {
+        let h = hints(guide.parts, x, meaning, sketch, strength.to_f32() / 100.0, LAST)?
+        find_noise(m.parts, x, meaning, LAST, .Some(h))?
+    }
+    m.reveal(start, found, on)?
+}

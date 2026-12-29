@@ -2,6 +2,8 @@ namespace sanguine
 
 /// The number of words the text model reads, filled up with end marks.
 pub const WORDS: u64 = 77
+/// How many of them are left for the sentence, between a start mark and an end mark.
+pub const ROOM: u64 = WORDS - 2
 const START: u32 = 49406
 const END: u32 = 49407
 
@@ -116,12 +118,12 @@ priv fn kind_of(c: std.text.Char) -> Kind {
     .Mark
 }
 
-/// The numbers CLIP gives a prompt: a start mark, up to 75 pieces, end marks up to 77.
+/// Cuts a sentence into pieces, however many there are, and gives their numbers.
 /// Capital letters do not count. Letters stay together, digits stand alone, other signs stay together.
-pub fn Vocabulary.tokens(v: Vocabulary, prompt: str) -> Vec<u32> {
+pub fn Vocabulary.pieces(v: Vocabulary, prompt: str) -> Vec<u32> {
     let text = std.text.lower(prompt)
     let bytes: [u8] = text
-    let out: Vec<u32> = [START]
+    let out = Vec.new<u32>()
     let at: u64 = 0
     while at < bytes.len() {
         let first = std.text.decode_char(text, at)
@@ -158,7 +160,13 @@ pub fn Vocabulary.tokens(v: Vocabulary, prompt: str) -> Vec<u32> {
         spell(v, bytes[at..end], mut out)
         at = end
     }
-    out.truncate(WORDS - 1)
+    out
+}
+
+/// The numbers CLIP gives a prompt: a start mark, up to 75 pieces, end marks up to 77.
+pub fn Vocabulary.tokens(v: Vocabulary, prompt: str) -> Vec<u32> {
+    let out: Vec<u32> = [START]
+    for p in v.pieces(prompt) { if out.len() < WORDS - 1 { out.push(p) } }
     for _ in out.len()..WORDS { out.push(END) }
     out
 }

@@ -1,0 +1,263 @@
+namespace app
+
+// A server for AI agents that speaks the Model Context Protocol: one JSON message per line, in on
+// standard input and out on standard output. https://modelcontextprotocol.io
+//
+// The server remembers nothing. Every picture file holds its recipe and its sketch, so an agent goes
+// on from a picture by naming the file, even weeks later or from another program.
+
+/// The versions this server speaks, the newest first. Up to 2025 an agent says hello with
+/// `initialize`. Since 2026 every message says for itself which version it is in.
+const VERSIONS: [str; 5] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+
+const ADVICE: str = "Sanguine draws pictures on this computer, about one second each, so try things out and look at the result. Describe what to see in short English phrases, the most important first, then the style, such as: a cozy cottage in a meadow, oil painting. It cannot write text in pictures. To control where things are, give it a sketch as SVG lines: only outlines count, not colors, and simple shapes work best. Each picture is a PNG file with its recipe and sketch inside. Go on from it with `change`: what you do not mention stays the same, and the same seed keeps the picture similar."
+
+const TOOLS: str = r##"[
+    {
+        "name": "draw", "title": "Draw a new picture",
+        "description": "Draws a picture from a description, and from a sketch if you give one. Returns the picture and the file it is in.",
+        "inputSchema": {"type": "object", "required": ["sentence"], "additionalProperties": false, "properties": {
+            "sentence": {"type": "string", "description": "What to see, in English: things first, then place, light and style. About 50 words count at most."},
+            "sketch": {"type": "string", "description": "Lines for the picture to follow: SVG text, or the path of an SVG or PNG file with dark lines on white. SVG numbers are pixels of the picture, 0 0 is the top left, unless there is a viewBox. Known: path, line, polyline, polygon, rect, circle, ellipse, g. No transform, no text. Lines are 8 wide unless stroke-width says otherwise. fill=\"white\" hides what is behind a shape. Example for 512x512: <polygon points=\"120,260 256,140 392,260\"/><rect x=\"150\" y=\"260\" width=\"212\" height=\"170\"/>"},
+            "strength": {"type": "integer", "minimum": 0, "maximum": 100, "description": "How closely to follow the sketch. 80 if left out. Around 50 the picture gets more freedom."},
+            "size": {"type": "string", "pattern": "^[0-9]+x[0-9]+$", "description": "Width x height, each a multiple of 64 up to 2048. 512x512 if left out. The model is best at sizes near that."},
+            "seed": {"type": "integer", "minimum": 0, "description": "Another seed is another picture for the same words. Random if left out."},
+            "file": {"type": "string", "description": "Path of the PNG file to write. Named after the sentence if left out. An existing file is never replaced."}
+        }},
+        "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}
+    },
+    {
+        "name": "change", "title": "Change a picture",
+        "description": "Draws a picture again with something changed, as a new file. What you leave out stays as it was: sentence, seed, size, sketch and strength.",
+        "inputSchema": {"type": "object", "required": ["picture"], "additionalProperties": false, "properties": {
+            "picture": {"type": "string", "description": "Path of a PNG file that Sanguine drew."},
+            "sentence": {"type": "string", "description": "The whole new description, not only the difference."},
+            "add": {"type": "string", "description": "SVG shapes to draw on top of the sketch the picture has. stroke=\"white\" erases lines, and fill=\"white\" clears an area."},
+            "sketch": {"type": "string", "description": "A new sketch in place of the old one, as for draw."},
+            "strength": {"type": "integer", "minimum": 0, "maximum": 100, "description": "How closely to follow the sketch. 0 ignores it."},
+            "size": {"type": "string", "pattern": "^[0-9]+x[0-9]+$", "description": "Width x height. The sketch grows or shrinks along."},
+            "seed": {"type": "integer", "minimum": 0},
+            "file": {"type": "string", "description": "Path of the PNG file to write, as for draw."}
+        }},
+        "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}
+    },
+    {
+        "name": "look", "title": "Look at a picture and its sketch",
+        "description": "Shows a picture that Sanguine drew, what it was made from, and its sketch if it has one.",
+        "inputSchema": {"type": "object", "required": ["picture"], "additionalProperties": false, "properties": {
+            "picture": {"type": "string", "description": "Path of a PNG file that Sanguine drew."}
+        }},
+        "annotations": {"readOnlyHint": true, "openWorldHint": false}
+    }
+]"##
+
+/// What goes back to the agent, piece by piece.
+priv struct Reply { w: std.json.Writer }
+
+priv fn Reply.text(mut r: Reply, text: str) {
+    r.w.begin_object()
+    r.w.key("type")
+    r.w.str("text")
+    r.w.key("text")
+    r.w.str(text)
+    r.w.end_object()
+}
+
+priv fn Reply.image(mut r: Reply, png: [u8]) {
+    r.w.begin_object()
+    r.w.key("type")
+    r.w.str("image")
+    r.w.key("data")
+    r.w.str(std.enc.base64_str(png, .Standard))
+    r.w.key("mimeType")
+    r.w.str("image/png")
+    r.w.end_object()
+}
+
+/// A text among the arguments of a tool.
+priv fn word(given: std.json.Value, name: str) -> Option<str> fails { Trouble } {
+    let .Some(v) = given.get_view(name) else { return .None }
+    if v.is_null() { return .None }
+    let .Some(text) = v.as_str() else { fail Trouble { what: "$name wants a text" } }
+    .Some(text)
+}
+
+/// A whole number among the arguments of a tool.
+priv fn whole(given: std.json.Value, name: str) -> Option<u64> fails { Trouble } {
+    let .Some(v) = given.get_view(name) else { return .None }
+    if v.is_null() { return .None }
+    let .Some(n) = v.as_u64() else { fail Trouble { what: "$name wants a whole number from 0 up" } }
+    .Some(n)
+}
+
+/// The plan that the arguments of `draw` and `change` describe.
+priv fn asked_for(tool: str, given: std.json.Value) -> Plan needs { std.sys.Fs, std.sys.Random } fails { Trouble, sanguine.Problem, std.sys.IoError, std.os.Errno } {
+    let p = if tool == "change" {
+        let .Some(path) = word(given, "picture")? else { fail Trouble { what: "change needs a picture, the path of a PNG file that Sanguine drew" } }
+        Plan.of(path)?
+    } else { Plan { sentence: "", canvas: sanguine.Canvas { seed: random_seed()? }, sketch: .None, strength: STRENGTH } }
+    if word(given, "sentence")? is .Some(sentence) { p.sentence = sentence.trim().clone() }
+    if p.sentence.is_empty() { fail Trouble { what: "draw needs a sentence that says what to see" } }
+    if word(given, "size")? is .Some(size) { p.resize(size)? }
+    if whole(given, "seed")? is .Some(seed) { p.canvas.seed = seed }
+    if word(given, "sketch")? is .Some(sketch) { p.take(sketch)? }
+    if word(given, "add")? is .Some(more) {
+        let s = if p.sketch is .Some(old) { old.clone() } else { sanguine.Sketch.new(p.canvas.width, p.canvas.height) }
+        s.svg(more)?
+        p.sketch = .Some(move s)
+    }
+    if whole(given, "strength")? is .Some(strength) { p.strength = strength }
+    if p.strength > 100 { fail Trouble { what: "strength goes from 0 to 100" } }
+    p
+}
+
+/// Does what a tool is for, and puts the answer into `r`.
+priv fn use(tool: str, given: std.json.Value, o: Options, mut r: Reply) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Trouble, sanguine.Problem, std.sys.IoError, std.os.Errno } {
+    let known: Vec<str> = match tool {
+        "draw" => ["sentence", "sketch", "strength", "size", "seed", "file"],
+        "change" => ["picture", "sentence", "add", "sketch", "strength", "size", "seed", "file"],
+        _ => ["picture"],
+    }
+    if given is .Object { keys, .. } { for i in 0..keys.len() {
+        let k = keys[i]
+        if !known.contains(k) { fail Trouble { what: "$tool does not know \"$k\", only ${std.text.join(known, ", ")}" } }
+    } }
+    if tool == "look" {
+        let .Some(path) = word(given, "picture")? else { fail Trouble { what: "look needs a picture, the path of a PNG file that Sanguine drew" } }
+        let p = Plan.of(path)?
+        r.text(p.recipe().line())
+        r.image(std.sys.Fs.read(path)?)
+        if p.sketch is .Some(s) {
+            r.text("Its sketch, which the picture follows with strength ${p.strength}:")
+            r.image(s.picture().png("a sketch"))
+        }
+        return
+    }
+    let p = asked_for(tool, given)?
+    // An agent does not wait for a download of many minutes. It can tell somebody instead.
+    let missing = o.model.is_none() && on_disk(drawing())? is .None || p.follows() && on_disk(tracing())? is .None
+    if missing { fail Trouble { what: "the models are not on this computer yet. Run `sanguine --fetch` once, which loads 2.5 GB, and then try again" } }
+    let named = word(given, "file")?
+    if named is .Some(name) {
+        if !is_png(name) { fail Trouble { what: "file wants a name that ends in .png" } }
+        if std.sys.Fs.exists(name)? { fail Trouble { what: "$name is already there, please choose another name" } }
+    }
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(model_file(o.model)?))?
+    defer close(move file)
+    let model = sanguine.Model.open(file.view_of())?
+    let t0 = std.perf.now_ns()
+    let picture = p.draw(model)?
+    let tenths = (std.perf.now_ns() - t0) / 100000000
+    let path = named ?? free_name(p.recipe(), o.folder ?? "")?
+    make_room(path)?
+    let png = p.png(picture)
+    std.sys.Fs.write(path, png)?
+    r.text(p.facts(std.path.resolve(path)?, picture, tenths))
+    let pieces = model.pieces(p.sentence)
+    if pieces > sanguine.ROOM { r.text("The sentence is too long: it has $pieces pieces, and only the first ${sanguine.ROOM} count.") }
+    r.image(png)
+}
+
+priv fn refusal(id: str, code: i64, what: str, more: str = "") -> str {
+    let text = std.bytes.Bytes.new()
+    std.json.push_str(mut text, what)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.text.from_utf8_lossy(text.view_of())}$more}}"
+}
+
+/// The answer to one message, or `None` if it does not want one.
+priv fn respond(line: str, o: Options) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let message = std.json.Value.parse(line) catch { std.json.Bad { .. } => { return .Some(refusal("null", -32700, "this is not JSON")) } }
+    let method = if message.get_view("method") is .Some(m) { m.as_str() } else { Option<str>.None }
+    let .Some(id) = message.get_view("id") else { return if method is .Some(_) { .None } else { .Some(refusal("null", -32600, "this is not a request")) } }
+    let id = if id.is_str() || id.is_number() { id.encode() } else { "null" }
+    let .Some(method) = method else { return if message.get_view("result") is .None && message.get_view("error") is .None { .Some(refusal(id, -32600, "a request needs a method")) } else { .None } }
+    let nothing = std.json.Value.Null
+    let params = message.get_view("params") ?? nothing
+    let version = if params.get_view("_meta") is .Some(meta) { if meta.get_view(VERSION_KEY) is .Some(v) { v.as_str() } else { Option<str>.None } } else { Option<str>.None }
+    if version is .Some(v) { if v != VERSIONS[0] {
+        let asked = std.bytes.Bytes.new()
+        std.json.push_str(mut asked, v)
+        return .Some(refusal(id, -32022, "Unsupported protocol version", ",\"data\":{\"supported\":[\"${VERSIONS[0]}\"],\"requested\":${std.text.from_utf8_lossy(asked.view_of())}}"))
+    } }
+    // Only agents of the new kind know these words.
+    let modern = if version is .Some(_) { "\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"sanguine\",\"version\":\"0.1.0\"}}," } else { "" }
+    let keep = if version is .Some(_) { ",\"ttlMs\":3600000,\"cacheScope\":\"public\"" } else { "" }
+    let head = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$modern"
+    let advice = std.json.Value.Str { value: ADVICE }.encode()
+    match method {
+        "initialize" => {
+            let wish = if params.get_view("protocolVersion") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let agreed = VERSIONS[1]
+            for i in 1..VERSIONS.len() { if VERSIONS[i] == wish { agreed = VERSIONS[i] } }
+            .Some("$head\"protocolVersion\":\"$agreed\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"sanguine\",\"version\":\"0.1.0\"},\"instructions\":$advice}}")
+        },
+        "server/discover" => .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"sanguine\",\"version\":\"0.1.0\"}},\"supportedVersions\":[\"${VERSIONS[0]}\"],\"capabilities\":{\"tools\":{}},\"instructions\":$advice,\"ttlMs\":3600000,\"cacheScope\":\"public\"}}"),
+        "ping" => .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"),
+        "tools/list" => {
+            let tools = (std.json.Value.parse(TOOLS) catch { std.json.Bad { .. } => std.json.Value.Null }).encode()
+            .Some("$head\"tools\":$tools$keep}}")
+        },
+        "tools/call" => {
+            let tool = if params.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+            if tool != "draw" && tool != "change" && tool != "look" { return .Some(refusal(id, -32602, "there is no tool \"$tool\", only draw, change and look")) }
+            let r = Reply { w: std.json.Writer.new() }
+            r.w.begin_array()
+            // Mistakes go to the agent as an answer, because it can put them right.
+            let trouble = try {
+                use(tool, params.get_view("arguments") ?? nothing, o, mut r)?
+                ""
+            } catch {
+                Trouble { what } | sanguine.Problem { what } => what,
+                std.sys.IoError { path, kind } => "$path: ${kind.message()}",
+                std.os.Errno { .. } => "the system gave no random number, please choose a seed",
+            }
+            if !trouble.is_empty() {
+                r = Reply { w: std.json.Writer.new() }
+                r.w.begin_array()
+                r.text(trouble)
+            }
+            r.w.end_array()
+            .Some("$head\"content\":${r.w.finish()},\"isError\":${!trouble.is_empty()}}}")
+        },
+        _ => .Some(refusal(id, -32601, "Method not found: $method")),
+    }
+}
+
+/// Answers one message after the other until the agent closes the line.
+priv fn serve(o: Options) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let typed = Typed { bytes: std.bytes.Bytes.new(), more: true }
+    loop {
+        let .Some(line) = typed.next()? else { return true }
+        if line.is_empty() { continue }
+        if respond(line, o) is .Some(reply) { if !std.sys.Stdio.write_out_or_broken_pipe("$reply\n")? { return true } }
+    }
+}
+
+test "agents of the old and of the new kind get an answer" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let o = cli.parse_versioned<Options>("sanguine", "0.1.0", ["--mcp"])?
+        let new = "\"params\":{\"_meta\":{\"$VERSION_KEY\":\"${VERSIONS[0]}\"}}"
+        let talk = [
+            ("{\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}", "\"protocolVersion\":\"2025-06-18\""),
+            ("{\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999\"}}", "\"protocolVersion\":\"2025-11-25\""),
+            ("{\"id\":\"a \\\" b\",\"method\":\"ping\"}", "\"id\":\"a \\\" b\",\"result\":{}"),
+            ("{\"id\":2,\"method\":\"tools/list\"}", "\"name\":\"draw\""),
+            ("{\"id\":3,\"method\":\"server/discover\",$new}", "\"supportedVersions\":[\"2026-07-28\"]"),
+            ("{\"id\":3,\"method\":\"tools/list\",$new}", "\"resultType\":\"complete\""),
+            ("{\"id\":4,\"method\":\"ping\",\"params\":{\"_meta\":{\"$VERSION_KEY\":\"x\"}}}", "-32022"),
+            ("{\"id\":5,\"method\":\"dance\"}", "-32601"),
+            ("{\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"dance\"}}", "-32602"),
+            ("{\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"draw\",\"arguments\":{\"prompt\":\"a\"}}}", "\"isError\":true"),
+            ("{\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",\"arguments\":{\"picture\":\"/no.png\"}}}", "/no.png"),
+            ("nonsense", "-32700"), ("[]", "-32600"),
+        ]
+        for (line, wanted) in talk {
+            let .Some(text) = respond(line, o) else { assert false }
+            assert text.contains(wanted) && !text.contains("\n")
+            // Whatever comes back is JSON.
+            assert std.json.Value.parse(text)?.is_object()
+        }
+        for line in ["{\"method\":\"notifications/initialized\"}", "{\"id\":1,\"result\":{}}"] { assert respond(line, o) is .None }
+    }
+}

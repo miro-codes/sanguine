@@ -1,0 +1,133 @@
+namespace app
+
+/// How closely to follow a sketch if nobody says so: what the authors of the model use.
+const STRENGTH: u64 = 80
+
+/// Everything a picture is made from, while somebody is still changing it.
+struct Plan { sentence: str, canvas: sanguine.Canvas, sketch: Option<sanguine.Sketch>, strength: u64 }
+
+priv fn random_seed() -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0) % 1000000
+}
+
+/// Whether the sketch has any say in the picture.
+fn Plan.follows(p: Plan) -> bool { if p.sketch is .Some(s) { p.strength > 0 && !s.is_blank() } else { false } }
+
+fn Plan.recipe(p: Plan) -> sanguine.Recipe {
+    let follow = Option<sanguine.Follow>.None
+    if p.follows() { if p.sketch is .Some(s) { follow = .Some(sanguine.Follow { ink: s.fingerprint(), strength: p.strength }) } }
+    sanguine.Recipe { sentence: p.sentence.clone(), canvas: p.canvas, follow }
+}
+
+/// What a picture that Sanguine drew was made from. Any other file is `None`.
+fn Plan.from(file: [u8]) -> Option<Plan> {
+    let (_, note) = sanguine.Picture.read(file)?
+    let r = sanguine.Recipe.read(note)?
+    let strength = if r.follow is .Some(f) { f.strength } else { STRENGTH }
+    .Some(Plan { sentence: r.sentence.clone(), canvas: r.canvas, sketch: sanguine.Sketch.inside(file), strength })
+}
+
+fn Plan.of(path: str) -> Plan needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let .Some(p) = Plan.from(std.sys.Fs.read(path)?) else { fail Trouble { what: "$path is no picture that Sanguine drew" } }
+    p
+}
+
+/// Changes the size. A sketch comes along.
+fn Plan.resize(mut p: Plan, size: str) fails { Trouble, sanguine.Problem } {
+    let .Some((width, height)) = sanguine.read_size(size) else { fail Trouble { what: "a size is two numbers such as 768x512, not \"$size\"" } }
+    p.canvas.width = width
+    p.canvas.height = height
+    p.canvas.check()?
+    if p.sketch is .Some(s) { p.sketch = .Some(s.fit(width, height)) }
+}
+
+/// Takes a sketch: the text of an SVG, or the name of a PNG or SVG file.
+fn Plan.take(mut p: Plan, sketch: str) needs { std.sys.Fs } fails { sanguine.Problem, std.sys.IoError } {
+    p.canvas.check()?
+    let file = if sketch.trim_start().starts_with("<") { std.bytes.of_str(sketch) } else { std.sys.Fs.read(sketch)? }
+    p.sketch = .Some(sanguine.Sketch.read(file, p.canvas.width, p.canvas.height)?)
+}
+
+/// Takes a recipe line. If it follows a sketch, that very sketch has to be here already.
+fn Plan.cook(mut p: Plan, r: sanguine.Recipe) fails { Trouble, sanguine.Problem } {
+    r.canvas.check()?
+    p.sentence = r.sentence.clone()
+    p.canvas = r.canvas
+    if p.sketch is .Some(s) { p.sketch = .Some(s.fit(r.canvas.width, r.canvas.height)) }
+    if r.follow is .Some(f) {
+        let .Some(s) = p.sketch else { fail Trouble { what: "this recipe follows a sketch, so it needs the picture too, with --from, or the sketch, with --sketch" } }
+        if s.fingerprint() != f.ink { fail Trouble { what: "this recipe follows another sketch: ${f.ink}, and this one is ${s.fingerprint()}" } }
+        p.strength = f.strength
+    } else { p.sketch = .None }
+}
+
+/// The picture as a file, with everything inside that somebody needs to go on from it.
+fn Plan.png(p: Plan, picture: sanguine.Picture) -> Vec<u8> {
+    let sketch = Option<sanguine.Sketch>.None
+    if p.sketch is .Some(s) { if !s.is_blank() { sketch = .Some(s.clone()) } }
+    picture.png(p.recipe().line(), sketch)
+}
+
+/// Draws the picture. The sketch model is only opened if there is a sketch, and only fetched then, too.
+fn Plan.draw(p: Plan, model: sanguine.Model) -> sanguine.Picture needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Trouble, sanguine.Problem, std.sys.IoError } {
+    if p.follows() { if p.sketch is .Some(s) {
+        // Opening it takes less than a hundredth of a second, so nobody has to keep it.
+        let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(at_hand(tracing())?))?
+        defer close(move file)
+        return model.trace(model.read(p.sentence)?, sanguine.Guide.open(file.view_of())?, s, p.strength, p.canvas)?
+    } }
+    model.draw(p.sentence, p.canvas)?
+}
+
+/// One line of JSON about a picture, for programs and agents.
+fn Plan.facts(p: Plan, file: str, picture: sanguine.Picture, tenths: u64) -> str {
+    let r = p.recipe()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("file")
+    w.str(file)
+    w.key("recipe")
+    w.str(r.line())
+    w.key("sentence")
+    w.str(p.sentence)
+    w.key("seed")
+    w.u64(p.canvas.seed)
+    w.key("size")
+    w.str("${p.canvas.width}x${p.canvas.height}")
+    if r.follow is .Some(f) {
+        w.key("strength")
+        w.u64(f.strength)
+    }
+    w.key("fingerprint")
+    w.str(picture.fingerprint())
+    w.key("seconds")
+    w.f64(tenths.to_f64() / 10.0)
+    w.end_object()
+    w.finish()
+}
+
+test "a plan goes into a picture file and comes back out of it" {
+    let sketch = sanguine.Sketch.new(64, 64)
+    sketch.svg("<line x1='5' y1='5' x2='60' y2='60'/>")?
+    let p = Plan { sentence: "zwei Füchse", canvas: sanguine.Canvas { seed: 7, width: 64, height: 64 }, sketch: .Some(sketch), strength: 60 }
+    let picture = sanguine.Picture { width: 1, height: 1, rgb: [1, 2, 3] }
+    let .Some(back) = Plan.from(p.png(picture)) else { assert false }
+    let line = p.recipe().line()
+    assert line.starts_with("sanguine1-sketch seed=7 64x64 ink=") && line.ends_with(" strength=60 zwei Füchse")
+    assert back.recipe().line() == line
+    // Without strength the picture is one without a sketch, but the sketch is not lost.
+    p.strength = 0
+    assert p.recipe().line() == "sanguine1 seed=7 64x64 zwei Füchse"
+    let .Some(quiet) = Plan.from(p.png(picture)) else { assert false }
+    assert quiet.sketch.is_some() && quiet.recipe().line() == line.replace("strength=60", "strength=$STRENGTH")
+    // A recipe wants its own sketch, and no other.
+    let .Some(r) = sanguine.Recipe.read(line) else { assert false }
+    back.cook(r)?
+    back.sketch = .Some(sanguine.Sketch.new(64, 64))
+    let told = try {
+        back.cook(r)?
+        false
+    } catch { Trouble { .. } | sanguine.Problem { .. } => true }
+    assert told
+    assert Plan.from(b"not a picture") is .None
+}
