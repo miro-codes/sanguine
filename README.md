@@ -220,6 +220,9 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, sanguine.Problem } {
 }
 ```
 
+The file `sdxs-512.sanguine` is the picture model. The program `sanguine` leaves it in `~/.cache/sanguine` after its first
+start ([on macOS and Windows](docs/library.md#draw-a-picture) in another folder).
+
 `--caps Scheduler` allows it to use several threads, and that is all it ever asks for. It cannot open a file or a
 connection, and the Blood compiler guarantees that. It takes bytes and gives back a picture. The rest is up to you.
 
