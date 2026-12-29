@@ -181,7 +181,7 @@ priv fn respond(line: str, o: Options) -> Option<str> needs { std.sys.Env, std.s
         return .Some(refusal(id, -32022, "Unsupported protocol version", ",\"data\":{\"supported\":[\"${VERSIONS[0]}\"],\"requested\":${std.text.from_utf8_lossy(asked.view_of())}}"))
     } }
     // Only agents of the new kind know these words.
-    let modern = if version is .Some(_) { "\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"sanguine\",\"version\":\"0.1.0\"}}," } else { "" }
+    let modern = if version is .Some(_) { "\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"sanguine\",\"version\":\"$VERSION\"}}," } else { "" }
     let keep = if version is .Some(_) { ",\"ttlMs\":3600000,\"cacheScope\":\"public\"" } else { "" }
     let head = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$modern"
     let advice = std.json.Value.Str { value: ADVICE }.encode()
@@ -190,9 +190,9 @@ priv fn respond(line: str, o: Options) -> Option<str> needs { std.sys.Env, std.s
             let wish = if params.get_view("protocolVersion") is .Some(v) { v.as_str() ?? "" } else { "" }
             let agreed = VERSIONS[1]
             for i in 1..VERSIONS.len() { if VERSIONS[i] == wish { agreed = VERSIONS[i] } }
-            .Some("$head\"protocolVersion\":\"$agreed\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"sanguine\",\"version\":\"0.1.0\"},\"instructions\":$advice}}")
+            .Some("$head\"protocolVersion\":\"$agreed\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"sanguine\",\"version\":\"$VERSION\"},\"instructions\":$advice}}")
         },
-        "server/discover" => .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"sanguine\",\"version\":\"0.1.0\"}},\"supportedVersions\":[\"${VERSIONS[0]}\"],\"capabilities\":{\"tools\":{}},\"instructions\":$advice,\"ttlMs\":3600000,\"cacheScope\":\"public\"}}"),
+        "server/discover" => .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"sanguine\",\"version\":\"$VERSION\"}},\"supportedVersions\":[\"${VERSIONS[0]}\"],\"capabilities\":{\"tools\":{}},\"instructions\":$advice,\"ttlMs\":3600000,\"cacheScope\":\"public\"}}"),
         "ping" => .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"),
         "tools/list" => {
             let tools = (std.json.Value.parse(TOOLS) catch { std.json.Bad { .. } => std.json.Value.Null }).encode()
@@ -236,7 +236,7 @@ priv fn serve(o: Options) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Proce
 
 test "agents of the old and of the new kind get an answer" {
     provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks } {
-        let o = cli.parse_versioned<Options>("sanguine", "0.1.0", ["--mcp"])?
+        let o = cli.parse_versioned<Options>("sanguine", VERSION, ["--mcp"])?
         let new = "\"params\":{\"_meta\":{\"$VERSION_KEY\":\"${VERSIONS[0]}\"}}"
         let talk = [
             ("{\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}", "\"protocolVersion\":\"2025-06-18\""),

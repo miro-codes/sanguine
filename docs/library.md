@@ -11,7 +11,7 @@
 Add Sanguine to a [Blood](https://blood-lang.org) project with
 
 ```bash
-blood pkg add github:miro-helmke/sanguine@v0.1.0 --caps Scheduler
+blood pkg add github:miro-helmke/sanguine@v0.2.0 --caps Scheduler
 ```
 
 and pin Blood itself to version 0.0.26 (`toolchain: "0.0.26"` in your `workspace.blood`). Another version may round
