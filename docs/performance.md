@@ -23,7 +23,7 @@ best this processor can do, but what is left if you do something else at the sam
 |---|--:|
 | all 16 threads, version 0.1.0 | 0.9 s |
 | 4 threads, version 0.1.0 | 1.1 to 1.6 s |
-| 4 threads, with everything that is new since | 1.2 to 1.6 s |
+| 4 threads, version 0.2.0 | 1.2 to 1.6 s |
 
 What came later, drawings, agents and the paint program, did not make pictures from a sentence noticeably slower.
 
@@ -70,7 +70,7 @@ processor, without a line of C or assembly.
   1.3 s, and all 36 tests 7 s, on about a quarter of the processor.
 - **A function says what it touches.** Files, network and threads are part of its signature. So the library can
   promise that it opens no file, and the compiler checks it. Tests get a pretend disk and a pretend system instead.
-- **The same bits everywhere.** The nine pictures in the [gallery](../gallery) come out the same as before, to the last bit,
+- **The same bits everywhere.** The nine pictures that 0.1.0 had in the [gallery](../gallery) come out the same as before, to the last bit,
   although much around them has changed.
 - **One source, many systems.** Windows, Linux, macOS and WebAssembly are built from the same files.
 

@@ -56,3 +56,12 @@ sanguine1 seed=9 768x512 fantasy landscape with floating islands and waterfalls,
 ```
 sanguine1 seed=2 1920x640 red chalk drawing of a mountain landscape with trees and a river, sanguine on aged paper, renaissance study
 ```
+
+<img src="a-cozy-cottage-in-deep-snow-at-night-oil-painting-7.png" width="512" alt="a cozy cottage in deep snow at night, oil painting">
+
+This one follows a drawing, a house and a moon made of a few lines. The drawing does not fit into a line, but it is inside
+the file. Go on from there with other words:
+
+```bash
+sanguine --from gallery/a-cozy-cottage-in-deep-snow-at-night-oil-painting-7.png a cozy cottage in a meadow, oil painting
+```

@@ -244,7 +244,7 @@ on Intel, AMD, ARM and Apple processors, for every change. A single wrong pixel 
 Sanguine is a library first, and the program is a thin layer on top. Add it to a Blood project:
 
 ```bash
-blood pkg add github:miro-helmke/sanguine@v0.1.0 --caps Scheduler
+blood pkg add github:miro-helmke/sanguine@v0.2.0 --caps Scheduler
 ```
 
 From a sentence to a picture takes three calls:
