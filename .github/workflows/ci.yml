@@ -127,6 +127,17 @@ jobs:
           ./sanguine a red fox in the snow --seed 7 | tee here.txt
           node web/check.mjs sanguine.wasm model/sdxs-512.sanguine "a red fox in the snow" 7 | tee there.txt
           diff <(grep -oE '[0-9a-f]{16}$' here.txt) <(grep -oE '[0-9a-f]{16}$' there.txt)
+      - name: Use the library in another project, with the example from the README
+        run: |
+          git branch here
+          blood new "$RUNNER_TEMP/myapp"
+          sed -n '/^namespace myapp/,/^```/p' README.md | sed '$d' > "$RUNNER_TEMP/myapp/main.blood"
+          cp model/sdxs-512.sanguine "$RUNNER_TEMP/myapp/"
+          cd "$RUNNER_TEMP/myapp"
+          blood pkg add "file://$GITHUB_WORKSPACE" --name sanguine --branch here --caps Scheduler
+          blood build myapp.main --lto thin -o myapp
+          ./myapp
+          file fox.png | grep '512 x 512'
       - uses: actions/upload-artifact@v7
         with:
           name: sanguine-wasm

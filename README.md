@@ -199,7 +199,7 @@ on Intel, AMD, ARM and Apple processors, for every change. A single wrong pixel 
 Sanguine is a library first, and the program is a thin layer on top. Add it to a Blood project:
 
 ```bash
-blood pkg add github:miro-helmke/sanguine@v0.1.0
+blood pkg add github:miro-helmke/sanguine@v0.1.0 --caps Scheduler
 ```
 
 From a sentence to a picture takes three calls:
@@ -217,8 +217,8 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, sanguine.Problem } {
 }
 ```
 
-The library asks for no permissions. It cannot open a file or a connection, and the Blood compiler guarantees that.
-It takes bytes and gives back a picture. The rest is up to you.
+`--caps Scheduler` allows it to use several threads, and that is all it ever asks for. It cannot open a file or a
+connection, and the Blood compiler guarantees that. It takes bytes and gives back a picture. The rest is up to you.
 
 You can also stop halfway: `read` turns a sentence into its meaning, and `paint` turns a meaning into a picture.
 Blend two meanings, and one picture turns into the other ([examples/morph.blood](examples/morph.blood)):

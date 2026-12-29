@@ -1,5 +1,5 @@
 Package {
     name: "examples"
     version: "0.1.0"
-    deps: [Dep { name: "sanguine", source: .Path { path: ".." } }]
+    deps: [Dep { name: "sanguine", source: .Path { path: ".." }, caps: [.Scheduler] }]
 }

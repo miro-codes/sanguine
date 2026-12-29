@@ -10,7 +10,7 @@
 Add Sanguine to a [Blood](https://blood-lang.org) project with
 
 ```bash
-blood pkg add github:miro-helmke/sanguine@v0.1.0
+blood pkg add github:miro-helmke/sanguine@v0.1.0 --caps Scheduler
 ```
 
 and pin Blood itself to version 0.0.26 (`toolchain: "0.0.26"` in your `workspace.blood`). Another version may round
@@ -19,7 +19,8 @@ differently, and then the same line no longer gives the same picture.
 **Build your program with `--lto thin`**, as in `blood build app.main --lto thin -o app`. On some processors it is several
 times faster that way. Add `BLOOD_CPU=native` in front if the program only has to run on your own computer.
 
-The library never touches files, the network or the clock. It takes bytes and returns bytes, so it runs anywhere.
+`--caps Scheduler` allows the library to use several threads. It never touches files, the network or the clock: it takes
+bytes and returns bytes, so it runs anywhere.
 
 ## Draw a picture
 
