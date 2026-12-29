@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 284" width="400" height="284" role="img" aria-label="Seconds for one picture of 512 x 512 pixels: 0.6 on AMD EPYC 9V45, 1.1 on Intel Xeon 8573C, 1.2 on Apple M1, 2.3 on AMD EPYC 7763" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<rect width="400" height="284" rx="14" fill="#FCEBD2"/>
+<text x="100.0" y="58" font-size="44" font-weight="700" fill="#C8412E" text-anchor="middle">0.6 s</text>
+<text x="100.0" y="90" font-size="15" font-weight="600" fill="#2B1A16" text-anchor="middle">AMD EPYC 9V45</text>
+<text x="100.0" y="111" font-size="13" font-weight="400" fill="#6B5B54" text-anchor="middle">Zen 5, as in Ryzen 9000</text>
+<text x="100.0" y="130" font-size="13" font-weight="400" fill="#6B5B54" text-anchor="middle">2 cores, Linux</text>
+<text x="300.0" y="58" font-size="44" font-weight="700" fill="#C8412E" text-anchor="middle">1.1 s</text>
+<text x="300.0" y="90" font-size="15" font-weight="600" fill="#2B1A16" text-anchor="middle">Intel Xeon 8573C</text>
+<text x="300.0" y="111" font-size="13" font-weight="400" fill="#6B5B54" text-anchor="middle">Emerald Rapids</text>
+<text x="300.0" y="130" font-size="13" font-weight="400" fill="#6B5B54" text-anchor="middle">2 cores, Linux</text>
+<path d="M200.0 26V130" stroke="#E6CFAF"/>
+<text x="100.0" y="186" font-size="44" font-weight="700" fill="#C8412E" text-anchor="middle">1.2 s</text>
+<text x="100.0" y="218" font-size="15" font-weight="600" fill="#2B1A16" text-anchor="middle">Apple M1</text>
+<text x="100.0" y="239" font-size="13" font-weight="400" fill="#6B5B54" text-anchor="middle">Macs from 2020</text>
+<text x="100.0" y="258" font-size="13" font-weight="400" fill="#6B5B54" text-anchor="middle">3 cores, macOS</text>
+<text x="300.0" y="186" font-size="44" font-weight="700" fill="#C8412E" text-anchor="middle">2.3 s</text>
+<text x="300.0" y="218" font-size="15" font-weight="600" fill="#2B1A16" text-anchor="middle">AMD EPYC 7763</text>
+<text x="300.0" y="239" font-size="13" font-weight="400" fill="#6B5B54" text-anchor="middle">Zen 3, as in Ryzen 5000</text>
+<text x="300.0" y="258" font-size="13" font-weight="400" fill="#6B5B54" text-anchor="middle">2 cores, Windows</text>
+<path d="M200.0 154V258" stroke="#E6CFAF"/>
+</svg>

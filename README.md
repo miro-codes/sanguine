@@ -14,6 +14,7 @@
 <p align="center">
   <a href="#how-fast-it-is">
     <picture>
+      <source media="(max-width: 900px)" srcset="assets/speed-small.svg">
       <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
       <img src="assets/speed-light.svg" width="100%" alt="Seconds for one picture: 0.6 on an AMD EPYC 9V45, 1.1 on an Intel Xeon 8573C, 1.2 on an Apple M1, 2.3 on an AMD EPYC 7763">
     </picture>
@@ -48,6 +49,7 @@ And it is exact. **The same line gives the same picture, down to the last bit**,
 ## How fast it is
 
 <picture>
+  <source media="(max-width: 900px)" srcset="assets/speed-chart-small.svg">
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-chart-dark.svg">
   <img src="assets/speed-chart-light.svg" width="100%" alt="A chart of the times in the table below">
 </picture>
