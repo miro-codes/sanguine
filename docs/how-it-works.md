@@ -30,6 +30,11 @@ original, goes over the noise three times, each time at half the size, so that i
 scene. On the way back up it is reminded of what it saw on the way down. At every size it compares the picture with the
 words. Other models repeat this 20 or 50 times. SDXS was trained to do it once.
 
+**With a sketch** (`Model.trace` in [guide.blood](../src/guide.blood)), a second model comes before this step. It is a copy
+of the way down of the large one, trained once more to look at drawings. It sees the same noise and the same words, and the
+lines as well. What it finds is added to what the large model remembers from its own way down, and so the picture grows
+along the lines. The strength is simply the number that these findings are multiplied by.
+
 **5. Color** (`decode` in [sdxs.blood](../src/sdxs.blood)). A small decoder doubles the size three times and turns the
 four layers into red, green and blue.
 
