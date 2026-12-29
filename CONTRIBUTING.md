@@ -34,8 +34,7 @@ blood build app.main --lto thin -o sanguine     # the program
 blood run examples.speed.main --release         # did it get faster?
 ```
 
-Two of the tests need the picture model. They use the one that `sanguine` fetched on its first start and are skipped
-without it.
+Three of the tests need the models. They use the ones that `sanguine --fetch` has fetched and are skipped without them.
 
 ## Where things are
 

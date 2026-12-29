@@ -2,6 +2,7 @@
 
 - [Draw a picture](#draw-a-picture)
 - [Stop halfway](#stop-halfway)
+- [Follow a sketch](#follow-a-sketch)
 - [Recipes](#recipes)
 - [Building blocks for your own models](#building-blocks-for-your-own-models)
 - [Make a model file](#make-a-model-file)
@@ -73,6 +74,30 @@ blood run examples.morph.main --release -- ~/.cache/sanguine/sdxs-512.sanguine "
 
 <img src="../assets/morph.webp" width="100%" alt="Five pictures: a red fox in the snow turns step by step into a white owl in the snow">
 
+## Follow a sketch
+
+A second model, the `Guide`, looks at a drawing and tells the first one where things belong:
+
+```blood
+let guide = sanguine.Guide.open(guide_file)?
+let sketch = sanguine.Sketch.new(512, 512)
+sketch.svg("<circle cx='256' cy='200' r='90'/>")?
+let on = sanguine.Canvas { seed: 7 }
+let picture = model.trace(model.read("a full moon over the sea")?, guide, sketch, 80, on)?
+std.sys.Fs.write("moon.png", picture.png("any text you like", .Some(sketch)))?
+```
+
+| | |
+|---|---|
+| `Guide.open(file)` | Opens the guide, which `sanguine --fetch` leaves next to the model as `sdxs-512-sketch.sanguine`. |
+| `Sketch.new(width, height)` | Empty paper. `sketch.ink` has one byte per pixel, from 0 for paper to 255 for a line. |
+| `Sketch.read(file, width, height)` | A drawing from an SVG or PNG file. |
+| `sketch.svg(text)` | Draws SVG shapes on top. [Which ones](agents.md#sketches) |
+| `sketch.stroke(from, to, width)` | Draws one straight piece of a line. |
+| `sketch.fit(width, height)` | The same drawing in another size, with its proportions. |
+| `model.trace(meaning, guide, sketch, strength, canvas)` | Like `paint`, but following the sketch, which has the size of the picture. `strength` goes from 0 to 100. At 0, and for empty paper, the picture is the one that `paint` gives. |
+| `picture.png(note, sketch)` | Puts the sketch into the file, too, and `Sketch.inside(file)` finds it there. |
+
 ## Recipes
 
 A recipe is everything that decides a picture, in one line: `sanguine1 seed=7 512x512 a red fox in the snow`.
@@ -82,6 +107,7 @@ A recipe is everything that decides a picture, in one line: `sanguine1 seed=7 51
 | `Recipe.read(line)` | Takes a line apart. `None` if it is just a sentence. |
 | `recipe.line()` | Puts it back together. |
 | `recipe.sentence`, `recipe.canvas` | What to pass to `model.draw`. |
+| `recipe.follow` | If the picture follows a sketch: its fingerprint `ink` and the `strength`. |
 
 Pass `recipe.line()` to `picture.png`, and `sanguine --check` can check the file.
 
@@ -96,6 +122,7 @@ weights and biases of one layer and points straight into the model file.
 | | |
 |---|---|
 | `Weights.open(file)` | Opens any [safetensors](https://github.com/huggingface/safetensors) file with 32-bit weights, or a shrunken one. |
+| `Weights.open_torch(file)` | Opens a `.bin` file of PyTorch with 32-bit weights. Such files are small programs, but this only reads them and runs nothing. |
 | `weights.layer(name, count, outputs)` | The layer `name.weight` with `name.bias`, after checking the number of weights. |
 | `weights.table(name, rows, width)` | Rows to look up, such as the meaning of each word: `table.at(row, i)`. |
 | `squeeze(weight, outputs, window)` | Rounds 32-bit weights to bytes. You get the `weight` and the `scale` of a `Layer`. |

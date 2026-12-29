@@ -42,7 +42,7 @@
 
 Sanguine is a small framework for making pictures from text, written from scratch in
 [Blood](https://blood-lang.org). There is no PyTorch underneath, no CUDA and no maths library. Every step from
-your words to the finished picture is in 2,500 lines of Blood that you can read in an evening.
+your words to the finished picture is in fewer than 4,000 lines of Blood that you can read yourself.
 
 And it is exact. **The same line gives the same picture, down to the last bit**, on every computer it runs on.
 
@@ -71,7 +71,7 @@ And it is exact. **The same line gives the same picture, down to the last bit**,
 
 </details>
 
-**The model** is the same in every row, and the only one so far:
+**The model** is the same in every row:
 
 | Model | Steps | Weights | On disk | Memory while drawing |
 |---|---|---|---|---|
@@ -82,6 +82,10 @@ picture with the same model on the same computer. It got to try 32 and 16 bits p
 three processors that are made for these 16 bits, PyTorch is slightly faster. On the other six, Sanguine takes between a
 third and three quarters of the time. You can check all of it: [the script](compare/pytorch.py),
 [the runs](https://github.com/miro-helmke/sanguine/actions/workflows/compare.yml).
+
+**With a drawing**, it takes longer: 2.1 s for 512x512 on a Ryzen 7 5700X that lends it only 4 of its 16 threads, and 0.75 s
+for the quick picture while you paint. **[How smoothly it runs](docs/performance.md)** is an honest assessment, also of
+Blood, the language it is written in.
 
 **How fast is yours?** `sanguine --speed` draws the picture three times and prints your processor and the time.
 [Send it in](https://github.com/miro-helmke/sanguine/issues/new?template=speed.yml), and it gets a row.
@@ -124,6 +128,7 @@ shrinks it to 454 MB. This happens once. From then on it needs no internet, and 
 - 64-bit Linux (Intel, AMD or ARM), macOS 15 or newer (Apple or Intel), or Windows 10 or 11 (Intel or AMD)
 - 2.3 GB of free disk space for the first start, half a gigabyte afterwards
 - 1 GB of free memory
+- For drawings: 1 GB more for the first time, and 193 MB afterwards
 - No graphics card
 
 </details>
@@ -153,6 +158,9 @@ Delete the program and the model. That is all there is.
 | to see it right away | `sanguine a red fox in the snow --open` |
 | a whole list, one sentence per line | `cat sentences.txt \| sanguine` |
 | to be asked | `sanguine` |
+| to paint, and see the picture follow | `sanguine --paint` |
+| a picture that follows a drawing | `sanguine a cottage in a meadow --sketch house.png` |
+| to change a picture, and keep the rest | `sanguine --from a-cottage-in-a-meadow-7.png a cottage in winter` |
 | everything else | `sanguine --help` |
 
 **Good sentences** are in English and say what is in the picture, where it is, and what it should look like:
@@ -161,6 +169,37 @@ Delete the program and the model. That is all there is.
 
 **Put the sentence in quotes** if it contains commas, apostrophes or other signs, because terminals read some of them as
 commands: `sanguine "a lighthouse on a cliff, oil painting"`. When Sanguine asks you, no quotes are needed.
+
+## Draw, and the picture follows
+
+```bash
+sanguine --paint
+```
+
+opens a window with two sheets. On the left you draw, with a pen and an eraser. On the right the picture changes while
+you do, and it follows your lines. Change the sentence, and the same drawing becomes something else:
+
+<img src="assets/sketch.webp" width="100%" alt="A house drawn with a few lines, the painting of a cottage that follows them, the same cottage in snow at night, and once more with a moon where a circle was added">
+
+While the pen is down, small pictures keep up with it. When you lift it, the full one comes. *Save* puts it into the
+folder you are in, and *Open* brings a saved one back, with its sentence and its drawing. The window is a page in your
+browser, but nothing leaves your computer: only this computer can reach it, and it ends when you close it.
+
+The first time, Sanguine fetches a second model for this (746 MB, shrunken to 193 MB). It also works with a drawing from any
+other program: `--sketch` takes PNG and SVG files with dark lines on white, and `--strength` says how closely to follow
+them, from 0 to 100.
+
+## For AI agents
+
+`sanguine --mcp` lets an AI agent draw pictures, look at them and change them, with words and with sketches of its own. In
+Claude Code, for example:
+
+```bash
+sanguine --fetch
+claude mcp add sanguine -- sanguine --mcp --folder ~/Pictures/sanguine
+```
+
+**[Sanguine for AI agents](docs/agents.md)** has the tools, other programs, and the way without a protocol.
 
 ## One line, one picture
 
@@ -180,6 +219,9 @@ sanguine "sanguine1 seed=7 512x512 a red fox in the snow"
 ```
 
 The **fingerprint** is short enough to compare over the phone. If it is the same, so is the picture.
+
+If the picture follows a drawing, the recipe names the fingerprint of that drawing, too. The drawing does not fit into a
+line, so pass on the PNG file, which has it inside.
 
 The recipe is also inside every PNG file that Sanguine writes. So a picture can be checked at any time, on any
 computer: Sanguine reads the recipe, draws the picture again and compares every single pixel.
@@ -256,7 +298,7 @@ stay exact.
 - **512x512 is its home.** Larger pictures work well for landscapes, but tend to show a person or an animal twice.
 - **It runs on the processor only.** A good graphics card with other software is faster.
 - **It has no filter.** The model learned from pictures on the internet. Look at what it drew before you pass it on.
-- **It draws with one model** so far. The building blocks are there for more.
+- **It draws with one model** so far, and one more that looks at drawings. The building blocks are there for others.
 
 ## Build it yourself
 
@@ -281,9 +323,10 @@ request.
 **The picture model is not part of this repository.** Everybody fetches the original from its authors, and it has a
 license of its own. It is [SDXS-512-DreamShaper](https://huggingface.co/IDKiro/sdxs-512-dreamshaper) by Yuda Song, Zehao
 Sun and Xuanwu Yin ([paper](https://arxiv.org/abs/2403.16627)), under OpenRAIL++
-([full text](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/LICENSE.md)). The authors claim no
-rights in the pictures you make, but the license rules out some uses, such as harassing people or spreading false
-information to harm them. The model builds on [DreamShaper](https://huggingface.co/Lykon/dreamshaper-8) by Lykon, on
+([full text](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/LICENSE.md)). The
+[model for drawings](https://huggingface.co/IDKiro/sdxs-512-dreamshaper-sketch) is theirs as well, under the same license.
+The authors claim no rights in the pictures you make, but the license rules out some uses, such as harassing people or
+spreading false information to harm them. The model builds on [DreamShaper](https://huggingface.co/Lykon/dreamshaper-8) by Lykon, on
 [TAESD](https://github.com/madebyollin/taesd) by Ollin Boer Bohan and on [CLIP](https://github.com/openai/CLIP) by
 OpenAI. Thank you all.
 
