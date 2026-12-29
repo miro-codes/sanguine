@@ -101,7 +101,8 @@ irm https://raw.githubusercontent.com/miro-helmke/sanguine/main/install.ps1 | ie
 ```
 
 You would rather not paste lines into a terminal? Take the file for your computer from the
-[releases](https://github.com/miro-helmke/sanguine/releases/latest), unpack it and start `sanguine`.
+[releases](https://github.com/miro-helmke/sanguine/releases/latest), unpack it and start `sanguine`. macOS and Windows
+then warn you, because they do not know the program yet. With the lines above, they do not.
 
 ### 2. Draw something
 
