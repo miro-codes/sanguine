@@ -1,12 +1,18 @@
 namespace examples.speed
 
-priv fn filled(n: u64) -> Vec<u8> {
-    let v = Vec.with_capacity<u8>(n * 4)
-    for i in 0..n { v.push_u32_le(((i % 97).to_f32() * 0.01 - 0.5).to_bits()) }
+/// Weights as a model file holds them: signed bytes.
+priv fn weights(n: u64) -> Vec<u8> {
+    let v = Vec.zeroed_u8(n)
+    for i in 0..n { v[i] = (i * 7 % 251).to_u8() }
     v
 }
 
-const NO_BYTES: [u8; 0] = []
+/// Little-endian `f32` numbers.
+priv fn numbers(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n * 4)
+    for i in 0..n { v.push_u32_le(((i % 97).to_f32() * 0.0001 + 0.001).to_bits()) }
+    v
+}
 
 /// Times convolutions of the sizes the picture model uses. Needs no model file.
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -16,15 +22,18 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
             (640, 5120, 1, 32), (1280, 10240, 1, 16), (64, 64, 3, 512),
         ]
         for (c, channels, window, w) in cases {
-            let weight = filled(channels * c * window * window)
-            let bias = filled(channels)
+            let k = c * window * window
+            let weight = weights(channels * k)
+            // One factor for every 288 weights of an output channel.
+            let scale = numbers(channels * ((k + 287) / 288))
+            let bias = numbers(channels)
             let x = sanguine.Tensor { c, h: w, w, data: Vec.filled<f32>(c * w * w, 0.25) }
             let best: f64 = 0.0
             for _ in 0..4 {
                 let t0 = std.perf.now_ns()
-                let y = sanguine.conv(x, sanguine.Layer { weight, scale: NO_BYTES, bias }, channels, window: window)
+                let y = sanguine.conv(x, sanguine.Layer { weight, scale, bias }, channels, window: window)
                 let ns = (std.perf.now_ns() - t0).to_f64()
-                let speed = 2.0 * (channels * c * window * window * w * w).to_f64() / ns
+                let speed = 2.0 * (channels * k * w * w).to_f64() / ns
                 if speed > best && y.data[0] == y.data[0] { best = speed }
             }
             std.sys.Stdio.write_out("$c -> $channels channels, window $window, ${w}x$w: ${best.round()} GFLOP/s\n")?

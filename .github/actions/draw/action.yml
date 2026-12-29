@@ -1,0 +1,27 @@
+name: Draw
+description: Starts the program ./sanguine like a new user, compares every picture in gallery/ and measures the speed
+
+inputs:
+  name:
+    description: The name of the system, such as linux-x86_64
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The program keeps the picture model in this folder. It is fetched from its authors and never published by us.
+    - uses: actions/cache@v6
+      with:
+        path: model
+        key: model-sdxs-512-6765633c-${{ inputs.name }}
+    - name: Draw something, as on the first start
+      shell: bash
+      run: ./sanguine a red fox in the snow --seed 7 --size 256x256
+    - name: Draw every picture again and compare
+      shell: bash
+      run: ./sanguine --check gallery
+    - name: Measure the speed
+      shell: bash
+      run: |
+        ./sanguine --speed | tee speed.txt
+        { echo '| Processor | Threads | System | 512x512 |'; echo '|---|---|---|---|'; tail -n 1 speed.txt; } >> "$GITHUB_STEP_SUMMARY"

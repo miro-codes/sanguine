@@ -86,11 +86,22 @@ priv fn unpack(q: [u8], factor: f32, mut dst: [u8]) {
     }
 }
 
-/// Panels worked on together, so that their packed inputs fit the second-level cache.
+/// Reads one byte of every cache line, so that the memory is on its way before it is needed.
+priv fn announce(bytes: [u8], from: u64, count: u64) {
+    let at = from
+    while at < from + count {
+        let _ = std.u8.black_box(bytes[at])
+        at += 64
+    }
+}
+
+/// Panels of sixteen columns whose lined-up inputs are kept at once: small enough for the second-level
+/// cache of every common processor.
 const TILE: u64 = 8
 
-/// Computes the output channels from `from_o` on for the rows from `from_y` on.
-priv fn work(job: Job, from_y: u64, from_o: u64, outs: u64, mut part: [f32], act: Act) {
+/// Computes the output channels from `from_o` on for the rows from `from_y` on: bias, shift and sum.
+/// `part` holds row after row, and `outs` channels in each.
+priv fn work(job: Job, from_y: u64, from_o: u64, outs: u64, mut part: [f32]) {
     let w = job.out_w
     let rows = part.len() / (outs * w)
     for r in 0..rows {
@@ -130,6 +141,7 @@ priv fn work(job: Job, from_y: u64, from_o: u64, outs: u64, mut part: [f32], act
                         let q = job.layer.weight[row * k + p..row * k + p + n]
                         unpack(q, number(job.layer.scale, row * runs + run), mut strip.slice_mut(i * n * 4, (i + 1) * n * 4))
                     }
+                    for i in m..std.num.min(m + 6, outs - o) { announce(job.layer.weight, (from_o + o + i) * k + p, n) }
                 }
                 let row = from_o + o
                 let a = if packed { strip.view_of() } else { job.layer.weight[(row * k + p) * 4..(row + m) * k * 4] }
@@ -152,10 +164,11 @@ priv fn work(job: Job, from_y: u64, from_o: u64, outs: u64, mut part: [f32], act
         }
         j0 += wide
     }
-    if job.plus.len() > 0 {
-        let at = (from_y * job.out_c + from_o) * w
-        add_into(mut part, job.plus[at..at + part.len()])
-    }
+}
+
+/// The last steps, for whole numbers of rows: the shortcut and the activation.
+priv fn finish(job: Job, from: u64, mut part: [f32], act: Act) {
+    if job.plus.len() > 0 { add_into(mut part, job.plus[from..from + part.len()]) }
     activate(mut part, act)
 }
 
@@ -190,14 +203,45 @@ pub fn conv(x: Tensor, layer: Layer, channels: u64, how: Conv = Conv {}) -> Tens
         // A single row, such as a sentence: share out the channels.
         let some: u64 = 96
         std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), some * w) { i, mut part =>
-            work(job, 0, i * some, part.len() / w, mut part, how.act)
+            work(job, 0, i * some, part.len() / w, mut part)
+            finish(job, i * some * w, mut part, how.act)
         }
-    } else {
-        // Several rows per task share one pass over the weights; small pictures need smaller tasks.
-        let rows = std.num.max(1, (if out.h * w >= 1024 { 64 } else { 32 }) / w)
-        std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), rows * channels * w) { i, mut part =>
-            work(job, i * rows, 0, channels, mut part, how.act)
+        return out
+    }
+    let row = channels * w
+    if layer.scale.len() == 0 {
+        // Few weights: every task takes some rows, and all the weights.
+        let rows = std.num.max(1, 64 / w)
+        std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), rows * row) { i, mut part =>
+            work(job, i * rows, 0, channels, mut part)
+            finish(job, i * rows * row, mut part, how.act)
         }
+        return out
+    }
+    // Many weights, and reading them is slow: every task takes a tile of some rows and some channels,
+    // so that it reads its share of the weights only once for as many pixels as the cache can hold.
+    let rows = std.num.min(out.h, std.num.max(1, TILE * 16 / w))
+    let bands = (out.h + rows - 1) / rows
+    // About three tiles for each thread, so that none waits long for the last one. The numbers in the
+    // result are the same for every way to share out the work.
+    let share = channels * bands / (3 * std.tasks.Tasks.width()) / 6 * 6
+    let some = std.num.min(channels, std.num.max(48, std.num.min(384, share)))
+    let columns = (channels + some - 1) / some
+    let tile = rows * some * w
+    let tiles = Vec.filled<f32>(bands * columns * tile, 0.0)
+    std.tasks.par_for_chunks_mut(mut tiles.view_of_mut(), tile) { i, mut part =>
+        let (y, o) = (i / columns * rows, i % columns * some)
+        let (tall, outs) = (std.num.min(rows, out.h - y), std.num.min(some, channels - o))
+        work(job, y, o, outs, mut part[0..tall * outs * w])
+    }
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), row) { y, mut part =>
+        for column in 0..columns {
+            let o = column * some
+            let n = std.num.min(some, channels - o) * w
+            let from = (y / rows * columns + column) * tile + y % rows * n
+            let _ = std.slice.copy_from(mut part[o * w..o * w + n], tiles.view_of()[from..from + n])
+        }
+        finish(job, y * row, mut part, how.act)
     }
     out
 }

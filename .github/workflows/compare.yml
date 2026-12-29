@@ -1,0 +1,48 @@
+name: Compare with PyTorch
+
+# Draws the same picture with Sanguine and with PyTorch, one after the other on the same computer.
+# Start it by hand: Actions, "Compare with PyTorch", "Run workflow".
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+env:
+  SANGUINE_HOME: ${{ github.workspace }}/model
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  compare:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install PyTorch
+        run: |
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet diffusers transformers accelerate
+          python -c "import torch, os; print(torch.__version__, torch.get_num_threads(), 'of', os.cpu_count(), 'threads'); print(torch.__config__.parallel_info())"
+      - name: Sanguine
+        run: |
+          program=sanguine; if [ "$RUNNER_OS" = Windows ]; then program=sanguine.exe; fi
+          blood build app.main -o "$program"
+          ./sanguine --speed | tee sanguine.txt
+      - name: PyTorch
+        run: python compare/pytorch.py | tee pytorch.txt
+      - name: Sanguine again, in case the computer has become slower or faster
+        run: |
+          ./sanguine --speed | tee again.txt
+          { echo '| Program | System | 512x512 |'; echo '|---|---|---|'; tail -n 1 pytorch.txt; } >> "$GITHUB_STEP_SUMMARY"
+          { echo; echo '| Processor | Threads | System | 512x512 |'; echo '|---|---|---|---|'; tail -n 1 sanguine.txt; tail -n 1 again.txt; } >> "$GITHUB_STEP_SUMMARY"
