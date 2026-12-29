@@ -33,24 +33,42 @@ jobs:
       matrix:
         include:
           - { name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
-          - { name: linux-x86_64-compatible, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, cpu: generic }
-          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, cpu: generic }
-          - { name: macos-arm64, os: macos-15, target: aarch64-apple-darwin }
+          - { name: linux-x86_64-avx512, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, cpu: cascadelake }
+          - { name: linux-x86_64-compatible, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, cpu: generic, lto: "off" }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: linux-arm64-compatible, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, cpu: generic, lto: "off" }
+          - { name: macos-arm64, os: macos-26, target: aarch64-apple-darwin }
           - { name: windows-x86_64, os: windows-2025, target: x86_64-pc-windows-msvc }
-          - { name: windows-x86_64-compatible, os: windows-2025, target: x86_64-pc-windows-msvc, cpu: generic }
+          - { name: windows-x86_64-avx512, os: windows-2025, target: x86_64-pc-windows-msvc, cpu: cascadelake }
+          - { name: windows-x86_64-compatible, os: windows-2025, target: x86_64-pc-windows-msvc, cpu: generic, lto: "off" }
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/blood
-      - name: Build for every processor of this kind
+        id: blood
+      - name: Build for certain processors
         if: matrix.cpu
         run: echo "BLOOD_CPU=${{ matrix.cpu }}" >> "$GITHUB_ENV"
+      # A release needs every program tried out: start the failed jobs again, and they get another computer.
+      - name: Can this computer run it?
+        id: computer
+        run: |
+          able=yes
+          if [ "$BLOOD_CPU" = cascadelake ]; then able=${{ steps.blood.outputs.avx512 }}; fi
+          echo "able=$able" >> "$GITHUB_OUTPUT"
+          if [ $able = no ]; then
+            echo "Only built, not tried: this computer has no AVX-512." | tee -a "$GITHUB_STEP_SUMMARY"
+            case "$GITHUB_REF" in refs/tags/*) exit 1 ;; esac
+          fi
       - run: blood check
       - run: blood lint
       - run: blood test --release
+        if: steps.computer.outputs.able == 'yes'
       - name: Build
         run: |
           program=sanguine; if [ "$RUNNER_OS" = Windows ]; then program=sanguine.exe; fi
-          blood build app.main --target ${{ matrix.target }} -o "$program"
+          # Optimized across the whole program, or else the compiler may keep a call around the instruction that
+          # multiplies bytes. Without such an instruction, "off" is faster.
+          blood build app.main --lto ${{ matrix.lto || 'thin' }} --target ${{ matrix.target }} -o "$program"
           mkdir -p out
           if [ "$RUNNER_OS" = Windows ]; then
             powershell -Command "Compress-Archive $program, LICENSE out/sanguine-${{ matrix.name }}.zip"
@@ -61,7 +79,7 @@ jobs:
         if: matrix.name == 'macos-arm64'
         run: |
           mkdir intel
-          blood build app.main --target x86_64-apple-darwin -o intel/sanguine
+          blood build app.main --lto thin --target x86_64-apple-darwin -o intel/sanguine
           cp LICENSE intel/
           tar -czf out/sanguine-macos-x86_64.tar.gz -C intel sanguine LICENSE
       - uses: actions/upload-artifact@v7
@@ -69,6 +87,7 @@ jobs:
           name: sanguine-${{ matrix.name }}
           path: out/*
       - uses: ./.github/actions/draw
+        if: steps.computer.outputs.able == 'yes'
         with:
           name: ${{ matrix.name }}
 
@@ -96,12 +115,12 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: model
-          key: model-sdxs-512-6765633c-webassembly
+          key: model-sdxs-512-198fd6ed-webassembly
       - name: Build
         run: |
           mkdir -p out
-          blood build app.main -o sanguine
-          blood build web --target wasm32-unknown-unknown --emit cdylib -o sanguine.wasm
+          blood build app.main --lto thin -o sanguine
+          blood build web --lto thin --target wasm32-unknown-unknown --emit cdylib -o sanguine.wasm
           tar -czf out/sanguine-wasm.tar.gz sanguine.wasm LICENSE -C web sanguine.mjs
       - name: Draw the same picture both ways
         run: |
@@ -145,7 +164,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-22.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+        os: [ubuntu-24.04, ubuntu-22.04, ubuntu-24.04-arm, macos-15, macos-26, macos-15-intel, windows-2025]
     steps:
       - name: Linux and macOS
         if: runner.os != 'Windows'

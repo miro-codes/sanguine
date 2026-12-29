@@ -1,0 +1,100 @@
+namespace sanguine
+
+// Where the bytes of a shrunken layer lie. Sixteen outputs belong together, and their weights are
+// stored in the order in which the fast loops need them, so nobody has to sort them again.
+
+/// How one layer is cut into runs.
+///
+/// A run is one row of the window over at most 288 weights: 288 channels if the window is a single
+/// pixel, 96 channels if it is 3 x 3. All weights of a run share one factor for each output.
+@derive(Copy)
+struct Cut { channels: u64, size: u64 }
+
+/// How many channels a run covers, at most.
+fn Cut.most(c: Cut) -> u64 { KC / c.size / 4 * 4 }
+
+/// How many parts the channels fall into.
+fn Cut.parts(c: Cut) -> u64 { (c.channels + c.most() - 1) / c.most() }
+
+/// Channels in one part. Only the last part can be smaller than the others.
+fn Cut.width(c: Cut, part: u64) -> u64 { std.num.min(c.most(), c.channels - part * c.most()) }
+
+/// The same in groups of four, the unit that is multiplied at once.
+fn Cut.groups(c: Cut, part: u64) -> u64 { (c.width(part) + 3) / 4 }
+
+/// Bytes of weights for sixteen outputs.
+fn Cut.bytes(c: Cut) -> u64 { (c.channels + 3) / 4 * c.size * c.size * SIDE * 4 }
+
+/// Bytes of notes for sixteen outputs: a factor and the sum of the weights, for each run and output.
+fn Cut.notes(c: Cut) -> u64 { c.parts() * c.size * NOTE }
+
+/// Where the weights of a run begin. After that they count up by channel within a group of four, then
+/// by output, by group, and by column of the window.
+fn Cut.at(c: Cut, block: u64, part: u64, row: u64) -> u64 {
+    block * c.bytes() + (part * c.most() / 4 * c.size + row * c.groups(part)) * c.size * SIDE * 4
+}
+
+fn Cut.note(c: Cut, block: u64, part: u64, row: u64) -> u64 {
+    ((block * c.parts() + part) * c.size + row) * NOTE
+}
+
+/// Rounds the weights of a layer to bytes. You get the `weight` and the `scale` of a `Layer`.
+///
+/// `weight` holds little-endian `f32` in the usual order: output, channel, window row, window column.
+pub fn squeeze(weight: [u8], outputs: u64, window: u64) -> (Vec<u8>, Vec<u8>) {
+    let c = Cut { channels: weight.len() / 4 / outputs / (window * window), size: window }
+    let blocks = (outputs + SIDE - 1) / SIDE
+    let small = Vec.zeroed_u8(blocks * c.bytes())
+    let notes = Vec.zeroed_u8(blocks * c.notes())
+    let (size, k) = (c.size, c.channels * c.size * c.size)
+    for o in 0..outputs {
+        let (block, side) = (o / SIDE, o % SIDE)
+        let from = weight[o * k * 4..(o + 1) * k * 4]
+        for part in 0..c.parts() { for row in 0..size {
+            let (first, width, groups) = (part * c.most(), c.width(part), c.groups(part))
+            let top: f32 = 0.0
+            for i in 0..width { for column in 0..size {
+                top = std.f32.max(top, number(from, ((first + i) * size + row) * size + column).abs())
+            } }
+            let factor = top / 127.0
+            let sum: i32 = 0
+            let to = c.at(block, part, row)
+            for i in 0..width { for column in 0..size {
+                let v = number(from, ((first + i) * size + row) * size + column)
+                let q = if factor > 0.0 { std.num.clamp(std.f32.round_ties_even(v / factor), -127.0, 127.0).to_i8() } else { 0 }
+                small[to + ((column * groups + i / 4) * SIDE + side) * 4 + i % 4] = q.to_u8()
+                sum += q.to_i32()
+            } }
+            let note = c.note(block, part, row) + side * 4
+            std.bytes.store_u32_le_slice(mut notes, note, factor.to_bits())
+            std.bytes.store_u32_le_slice(mut notes, note + SIDE * 4, sum.to_u32())
+        } }
+    }
+    (small, notes)
+}
+
+test "squeezed weights are close to the originals, and every sum is right" {
+    let bad: u64 = 0
+    let shapes: [(u64, u64, u64); 4] = [(100, 20, 3), (300, 16, 1), (6, 3, 3), (60, 5, 5)]
+    for (channels, outputs, size) in shapes {
+        let c = Cut { channels, size }
+        let k = channels * size * size
+        let weight = Vec.new<u8>()
+        for i in 0..outputs * k { weight.push_u32_le(((i * 7919 % 2001).to_f32() * 0.001 - 1.0).to_bits()) }
+        let (small, notes) = squeeze(weight, outputs, size)
+        for o in 0..outputs { for part in 0..c.parts() { for row in 0..size {
+            let note = c.note(o / SIDE, part, row) + o % SIDE * 4
+            let factor = number(notes, note / 4)
+            let sum: i32 = 0
+            for i in 0..c.width(part) { for column in 0..size {
+                let at = c.at(o / SIDE, part, row) + ((column * c.groups(part) + i / 4) * SIDE + o % SIDE) * 4 + i % 4
+                let q = small[at].to_i8()
+                let want = number(weight, o * k + ((part * c.most() + i) * size + row) * size + column)
+                if (q.to_f32() * factor - want).abs() > factor * 0.501 { bad += 1 }
+                sum += q.to_i32()
+            } }
+            if std.bytes.load_u32_le(notes, note + SIDE * 4).to_i32() != sum { bad += 1 }
+        } } }
+    }
+    assert bad == 0
+}

@@ -13,7 +13,7 @@ runs:
     - uses: actions/cache@v6
       with:
         path: model
-        key: model-sdxs-512-6765633c-${{ inputs.name }}
+        key: model-sdxs-512-198fd6ed-${{ inputs.name }}
     - name: Draw something, as on the first start
       shell: bash
       run: ./sanguine a red fox in the snow --seed 7 --size 256x256

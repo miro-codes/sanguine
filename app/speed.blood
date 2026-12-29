@@ -49,11 +49,14 @@ pub fn speed(model: sanguine.Model) needs { std.sys.Env, std.sys.Stdio, std.sys.
         std.sys.Stdio.write_out("  ${tenths / 10}.${tenths % 10} s\n")?
         best = std.num.min(best, tenths)
     }
-    if print != "fde12099cf7ee8ae" { fail sanguine.Problem { what: "this is not the picture it should be ($print), please report this" } }
+    if print != "8231195a601da4b5" { fail sanguine.Problem { what: "this is not the picture it should be ($print), please report this" } }
     let system = match std.os.target() { .Windows => "Windows", .MacOs => "macOS", _ => "Linux" }
     let (name, threads) = processor()
     if std.sys.Env.var_non_empty("BLOOD_THREADS") is .Some(n) { threads = "$n of $threads" }
     std.sys.Stdio.write_out("\n| $name | $threads | $system | ${best / 10}.${best % 10} s |\n")?
+    if std.cpu.has_avx512_vnni() && !(std.os.target() is .MacOs) && !(sanguine.fastest() is .Wide) {
+        std.sys.Stdio.eprintln("\nThis processor has AVX-512. The file with avx512 in its name draws about twice as fast on it.")
+    }
 }
 
 test "a processor's name is found in what the system prints" {

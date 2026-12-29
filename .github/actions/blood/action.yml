@@ -3,6 +3,11 @@ description: >-
   Installs one exact version of the Blood compiler. Another version could round a sum differently, and then the
   pictures would no longer be the same.
 
+outputs:
+  avx512:
+    description: Whether this computer can run the programs with avx512 in their name, yes or no
+    value: ${{ steps.processor.outputs.avx512 }}
+
 runs:
   using: composite
   steps:
@@ -33,3 +38,15 @@ runs:
 
     - shell: bash
       run: blood --version && clang --version | head -1
+
+    # GitHub gives every job another computer.
+    - name: Look at the processor
+      id: processor
+      shell: bash
+      run: |
+        avx512=no
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64)   lscpu | grep -E 'Model name|^CPU\(s\)'; if grep -qw avx512_vnni /proc/cpuinfo; then avx512=yes; fi ;;
+          Windows-X64) if python -c "import ctypes, sys; sys.exit(not ctypes.windll.kernel32.IsProcessorFeaturePresent(41))"; then avx512=yes; fi ;;
+        esac
+        echo "avx512=$avx512" | tee -a "$GITHUB_OUTPUT"

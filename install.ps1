@@ -17,9 +17,14 @@
     $releases = 'https://github.com/miro-helmke/sanguine/releases'
     $from = if ($env:SANGUINE_VERSION) { "$releases/download/$env:SANGUINE_VERSION" } else { "$releases/latest/download" }
     $dir = if ($env:SANGUINE_DIR) { $env:SANGUINE_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\Sanguine' }
-    # Processors from before about 2013 lack the instructions that make Sanguine fast. 40 stands for AVX2.
+    # 40 stands for AVX2, which processors from before about 2013 do not have. 41 stands for AVX-512. The first
+    # processors with it cannot multiply bytes yet: Skylake-X, Cannon Lake and Xeon Phi, by their numbers.
     $system = Add-Type -PassThru -Name Kernel -Namespace Sanguine -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint feature);'
-    $file = if ($system::IsProcessorFeaturePresent(40)) { 'sanguine-windows-x86_64.zip' } else { 'sanguine-windows-x86_64-compatible.zip' }
+    $kind = if (-not $system::IsProcessorFeaturePresent(40)) { '-compatible' }
+        elseif (-not $system::IsProcessorFeaturePresent(41)) { '' }
+        elseif ($env:PROCESSOR_IDENTIFIER -match 'Family 6 Model (85 Stepping [0-4]|87|102|133)\b') { '' }
+        else { '-avx512' }
+    $file = "sanguine-windows-x86_64$kind.zip"
 
     $temp = Join-Path ([IO.Path]::GetTempPath()) "sanguine-$([guid]::NewGuid())"
     New-Item -ItemType Directory $temp | Out-Null

@@ -34,7 +34,7 @@ priv fn parts() -> Vec<Part> {
 
 /// The shrunken model, and what it has to be on every computer.
 const MODEL: str = "sdxs-512.sanguine"
-const MODEL_SHA256: str = "6765633cce69c9f777f57ebb7df6a21c8609601df049b54e932e4723c3b7ea00"
+const MODEL_SHA256: str = "198fd6ede6d30c2f6ae9b3dc001a2ffcac42139fab7328a004a56711c7331894"
 
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
 
@@ -119,7 +119,7 @@ priv fn fetch(folder: str, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.P
         files.push(move to)
     }
     say("\nChecking the files and shrinking them to a quarter of their size ...")
-    let s = sanguine.Shrinker.new(452000000)
+    let s = sanguine.Shrinker.new(455000000)
     let i: u64 = 0
     for p in parts() {
         if !take(mut s, p, files[i])? {

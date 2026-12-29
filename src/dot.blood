@@ -1,0 +1,355 @@
+namespace sanguine
+
+// Large layers calculate in whole numbers. Their weights are bytes in the model file, and their
+// inputs become bytes here, one small block at a time. Whole numbers do not round. So every
+// processor may add them up in the order and with the instructions that suit it best, and the sum
+// is still the same.
+
+/// How the processor multiplies bytes. The results are equal, only the speed differs.
+@derive(Copy)
+pub enum Dot {
+    /// Two products at a time, in 16 bits. Every processor can do this.
+    Pairs
+    /// The same with half as many columns, for processors with few registers.
+    Small
+    /// Four products at a time, both sides signed: Apple chips and most ARM processors since 2018.
+    Signed
+    /// Four products at a time, one side unsigned, in 512 bits: AVX-512 VNNI.
+    Wide
+}
+
+/// Lanes for the inputs of one group of four channels.
+@inline(always)
+fn Dot.lines(d: Dot) -> u64 {
+    match d { .Pairs | .Small => 2, _ => 1 }
+}
+
+/// Outputs that are computed together. Their weights lie side by side in the model file.
+const SIDE: u64 = 16
+
+/// Bytes that describe one run of weights for these outputs: a factor and a sum for each.
+const NOTE: u64 = 128
+
+/// Lanes at the start of a sheet that say what its bytes stand for: `input = (byte - zero) * step`.
+const RULER: u64 = 2
+
+/// How the inputs lie in a sheet: `groups` groups of four channels, one or two lines for each, `span`
+/// lanes in a line. The next column of the window begins `hop` lanes further on.
+@derive(Copy)
+struct Sheet { size: u64, groups: u64, span: u64, hop: u64 }
+
+/// Lanes of a whole sheet, with some to spare: the last column reads on beyond the last line.
+fn Sheet.lanes(s: Sheet, dot: Dot) -> u64 { RULER + s.groups * dot.lines() * s.span + (s.size - 1) * s.hop + 8 }
+
+@inline(always)
+priv fn bits(v: simd<f32, 8>) -> simd<i32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v, mut t, 0)
+    std.simd.i32x8.load(t, 0)
+}
+
+@inline(always)
+priv fn eight(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+
+/// Turns the inputs of `n` channels into bytes. The smallest and the largest number of the block mark
+/// the ends of a ruler with 255 marks, and zero falls exactly on one of them.
+///
+/// Channel `c` lies at `from[c * skip..]`, `span` numbers of it count.
+@inline(always)
+@overflow(wrap)
+priv fn measure(dot: Dot, from: [f32], skip: u64, n: u64, span: u64, mut to: [i32]) {
+    let (low, top) = (splat(0.0), splat(0.0))
+    let c: u64 = 0
+    while c + 4 <= n {
+        let four = from[c * skip..(c + 3) * skip + span]
+        let i: u64 = 0
+        while i < span {
+            let at = std.num.min(i, span - 8)
+            let (v0, v1) = (std.simd.f32x8.load_slice(four, at), std.simd.f32x8.load_slice(four, skip + at))
+            let (v2, v3) = (std.simd.f32x8.load_slice(four, 2 * skip + at), std.simd.f32x8.load_slice(four, 3 * skip + at))
+            low = std.simd.f32x8.min(low, std.simd.f32x8.min(std.simd.f32x8.min(v0, v1), std.simd.f32x8.min(v2, v3)))
+            top = std.simd.f32x8.max(top, std.simd.f32x8.max(std.simd.f32x8.max(v0, v1), std.simd.f32x8.max(v2, v3)))
+            i += 8
+        }
+        c += 4
+    }
+    while c < n {
+        for i in 0..span {
+            let v = splat(from[c * skip + i])
+            low = std.simd.f32x8.min(low, v)
+            top = std.simd.f32x8.max(top, v)
+        }
+        c += 1
+    }
+    let from_low = std.simd.f32x8.reduce_min(low)
+    let whole = std.simd.f32x8.reduce_max(top) - from_low
+    let up = if whole > 0.000000000000000000000000000001 { 254.0 / whole } else { 0.0 }
+    let zero = std.f32.round_ties_even((0.0 - from_low) * up)
+    // Signed bytes are 128 less than unsigned ones.
+    let shift: i32 = if dot is .Signed { 128 } else { 0 }
+    to[0] = zero.to_i32() - shift
+    to[1] = (whole / 254.0).to_bits().to_i32()
+    let (scale, zero) = (splat(up), splat(12582912.0 + zero))
+    let size = dot.lines() * span
+    let c: u64 = 0
+    while c + 4 <= n {
+        weave(dot, from[c * skip..(c + 3) * skip + span], skip, span, scale, zero, mut to[RULER + c / 4 * size..RULER + (c / 4 + 1) * size])
+        c += 4
+    }
+    if c < n {
+        let rest = Vec.filled<f32>(4 * span, 0.0)
+        for q in 0..n - c { let _ = std.slice.copy_from(mut rest[q * span..(q + 1) * span], from[(c + q) * skip..(c + q) * skip + span]) }
+        weave(dot, rest, span, span, scale, zero, mut to[RULER + c / 4 * size..RULER + (c / 4 + 1) * size])
+    }
+}
+
+/// Four channels become one line of lanes with four bytes each, or two lines with two bytes in 16 bits.
+///
+/// `zero` is so large a number that nothing after the point has room: adding it rounds, and the whole
+/// number that is left stands in the lowest bits.
+@inline(always)
+@overflow(wrap)
+priv fn weave(dot: Dot, four: [f32], skip: u64, span: u64, scale: simd<f32, 8>, zero: simd<f32, 8>, mut to: [i32]) {
+    let byte = eight(255)
+    let i: u64 = 0
+    while i < span {
+        let at = std.num.min(i, span - 8)
+        let v0 = bits(std.simd.f32x8.load_slice(four, at) * scale + zero) & byte
+        let v1 = bits(std.simd.f32x8.load_slice(four, skip + at) * scale + zero) & byte
+        let v2 = bits(std.simd.f32x8.load_slice(four, 2 * skip + at) * scale + zero) & byte
+        let v3 = bits(std.simd.f32x8.load_slice(four, 3 * skip + at) * scale + zero)
+        if dot.lines() == 2 {
+            std.simd.i32x8.store_slice(v0 | (v1 << eight(16)), mut to, at)
+            std.simd.i32x8.store_slice(v2 | ((v3 & byte) << eight(16)), mut to, span + at)
+        } else {
+            let all = v0 | (v1 << eight(8)) | (v2 << eight(16)) | (v3 << eight(24))
+            if dot is .Signed { all = all ^ eight(-2139062144) }
+            std.simd.i32x8.store_slice(all, mut to, at)
+        }
+        i += 8
+    }
+}
+
+/// The usual widths of a line get code of their own: 16 lanes for a window of one pixel, 18 for a
+/// window of 3 x 3.
+@inline(always)
+priv fn measure_span(dot: Dot, from: [f32], skip: u64, n: u64, span: u64, mut to: [i32]) {
+    match span {
+        16 => measure(dot, from, skip, n, 16, mut to),
+        18 => measure(dot, from, skip, n, 18, mut to),
+        _ => measure(dot, from, skip, n, span, mut to),
+    }
+}
+
+@inline(never)
+priv fn measure_pairs(from: [f32], skip: u64, n: u64, span: u64, mut to: [i32]) { measure_span(.Pairs, from, skip, n, span, mut to) }
+
+@inline(never)
+priv fn measure_signed(from: [f32], skip: u64, n: u64, span: u64, mut to: [i32]) { measure_span(.Signed, from, skip, n, span, mut to) }
+
+@inline(never)
+priv fn measure_wide(from: [f32], skip: u64, n: u64, span: u64, mut to: [i32]) { measure_span(.Wide, from, skip, n, span, mut to) }
+
+fn Dot.measure(d: Dot, from: [f32], skip: u64, n: u64, span: u64, mut to: [i32]) {
+    match d {
+        .Pairs | .Small => measure_pairs(from, skip, n, span, mut to),
+        .Signed => measure_signed(from, skip, n, span, mut to),
+        .Wide => measure_wide(from, skip, n, span, mut to),
+    }
+}
+
+/// `sum += inputs * weights`, the products within each lane added up. `at` finds one output's weights.
+@inline(always)
+priv fn products(dot: Dot, sum: simd<i32, 8>, inputs: simd<i32, 8>, weights: [u8], at: u64) -> simd<i32, 8> {
+    let a: [u8; 32] = [0; 32]
+    let b: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(inputs, mut a, 0)
+    std.simd.u32x8.store(std.simd.u32x8.splat(std.bytes.load_u32_le(weights, at)), mut b, 0)
+    match dot {
+        .Signed => std.simd.i8x32.sdot(sum, std.simd.i8x32.load(a, 0), std.simd.i8x32.load(b, 0)),
+        _ => std.simd.i32x8.wrapping_add(sum, std.simd.i16x16.madd(std.simd.i16x16.load(a, 0), std.simd.i16x16.load(b, 0))),
+    }
+}
+
+/// What turns the sums of one run back into numbers: `(sum - less) * times`, for each output.
+priv struct Finish { less: [i32; 16], times: [f32; 16] }
+
+@inline(always)
+priv fn finish8(sum: simd<i32, 8>, less: i32, times: f32, mut out: [f32], at: u64) {
+    let v = std.simd.i32x8.to_f32(std.simd.i32x8.wrapping_sub(sum, eight(less))) * splat(times)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, at) + v, mut out, at)
+}
+
+/// Four outputs, from `r` on, for sixteen columns, or eight if `small`.
+///
+/// The slices get shorter with every group, and the loop runs while there is enough of both. That way
+/// the compiler can see that no index is ever out of range, and leaves the checks out.
+@inline(always)
+priv fn four(dot: Dot, r: u64, span: u64, a: [u8], in: [i32], s: Sheet, end: Finish, mut out: [f32], w: u64, x: u64) {
+    let small = dot is .Small
+    let lines = dot.lines()
+    let step = SIDE * 4 * lines
+    let none = eight(0)
+    let (a0, a1, a2, a3) = (none, none, none, none)
+    let (b0, b1, b2, b3) = (none, none, none, none)
+    for kx in 0..s.size {
+        let q = a[kx * s.groups * step..(kx + 1) * s.groups * step]
+        let v = in[RULER + kx * s.hop..RULER + kx * s.hop + s.groups * (lines * span)]
+        while q.len() >= step && v.len() >= lines * span {
+            for l in 0..lines {
+                let at = r * 4 * lines + l * 4
+                let lo = std.simd.i32x8.load_slice(v, l * span)
+                a0 = products(dot, a0, lo, q, at)
+                a1 = products(dot, a1, lo, q, at + 4 * lines)
+                a2 = products(dot, a2, lo, q, at + 8 * lines)
+                a3 = products(dot, a3, lo, q, at + 12 * lines)
+                if !small {
+                    let hi = std.simd.i32x8.load_slice(v, l * span + 8)
+                    b0 = products(dot, b0, hi, q, at)
+                    b1 = products(dot, b1, hi, q, at + 4 * lines)
+                    b2 = products(dot, b2, hi, q, at + 8 * lines)
+                    b3 = products(dot, b3, hi, q, at + 12 * lines)
+                }
+            }
+            q = q[step..]
+            v = v[lines * span..]
+        }
+    }
+    let to = r * w + x
+    finish8(a0, end.less[r], end.times[r], mut out, to)
+    finish8(a1, end.less[r + 1], end.times[r + 1], mut out, to + w)
+    finish8(a2, end.less[r + 2], end.times[r + 2], mut out, to + 2 * w)
+    finish8(a3, end.less[r + 3], end.times[r + 3], mut out, to + 3 * w)
+    if !small {
+        finish8(b0, end.less[r], end.times[r], mut out, to + 8)
+        finish8(b1, end.less[r + 1], end.times[r + 1], mut out, to + w + 8)
+        finish8(b2, end.less[r + 2], end.times[r + 2], mut out, to + 2 * w + 8)
+        finish8(b3, end.less[r + 3], end.times[r + 3], mut out, to + 3 * w + 8)
+    }
+}
+
+/// All sixteen outputs at once, in registers of 512 bits.
+@inline(always)
+priv fn sixteen(span: u64, a: [u8], in: [i32], s: Sheet, end: Finish, mut out: [f32], w: u64, x: u64) {
+    let sums = [std.simd.i32x16.splat(0); 16]
+    for kx in 0..s.size {
+        let q = a[kx * s.groups * 64..(kx + 1) * s.groups * 64]
+        let v = in[RULER + kx * s.hop..RULER + kx * s.hop + s.groups * span]
+        while q.len() >= 64 && v.len() >= span {
+            let t: [u8; 64] = [0; 64]
+            std.simd.i32x16.store(std.simd.i32x16.load_slice(v, 0), mut t, 0)
+            let inputs = std.simd.u8x64.load(t, 0)
+            for r in 0..16 {
+                let u: [u8; 64] = [0; 64]
+                std.simd.i32x16.store(std.simd.i32x16.splat(std.bytes.load_u32_le(q, r * 4).to_i32()), mut u, 0)
+                sums[r] = std.simd.u8x64.usdot(sums[r], inputs, std.simd.i8x64.load(u, 0))
+            }
+            q = q[64..]
+            v = v[span..]
+        }
+    }
+    for r in 0..16 {
+        let t: [u8; 64] = [0; 64]
+        std.simd.i32x16.store(sums[r], mut t, 0)
+        finish8(std.simd.i32x8.load(t, 0), end.less[r], end.times[r], mut out, r * w + x)
+        finish8(std.simd.i32x8.load(t, 32), end.less[r], end.times[r], mut out, r * w + x + 8)
+    }
+}
+
+/// Adds one run of weights to sixteen outputs, for all sheets of a row.
+@inline(always)
+@overflow(wrap)
+priv fn sweep(dot: Dot, span: u64, a: [u8], note: [u8], sheets: [i32], lanes: u64, s: Sheet, mut out: [f32], w: u64) {
+    for j in 0..sheets.len() / lanes {
+        let in = sheets[j * lanes..(j + 1) * lanes]
+        let (zero, step) = (eight(in[0]), splat(std.f32.from_bits(in[1].to_u32())))
+        let end = Finish { less: [0; 16], times: [0.0; 16] }
+        for h in [0u64, 8u64] {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load(note, h * 4) * step, mut end.times, h)
+            std.simd.i32x8.store_slice(std.simd.i32x8.load(note, 64 + h * 4) * zero, mut end.less, h)
+        }
+        let x = j * 16
+        if dot is .Wide {
+            sixteen(span, a, in, s, end, mut out, w, x)
+            continue
+        }
+        four(dot, 0, span, a, in, s, end, mut out, w, x)
+        four(dot, 4, span, a, in, s, end, mut out, w, x)
+        four(dot, 8, span, a, in, s, end, mut out, w, x)
+        four(dot, 12, span, a, in, s, end, mut out, w, x)
+        if dot is .Small {
+            let right = in[8..]
+            four(dot, 0, span, a, right, s, end, mut out, w, x + 8)
+            four(dot, 4, span, a, right, s, end, mut out, w, x + 8)
+            four(dot, 8, span, a, right, s, end, mut out, w, x + 8)
+            four(dot, 12, span, a, right, s, end, mut out, w, x + 8)
+        }
+    }
+}
+
+/// The two usual widths of a line get code of their own: 16 lanes for a window of one pixel, 18 for
+/// a window of 3 x 3.
+@inline(always)
+priv fn sweep_span(dot: Dot, a: [u8], note: [u8], sheets: [i32], lanes: u64, s: Sheet, mut out: [f32], w: u64) {
+    match s.span {
+        16 => sweep(dot, 16, a, note, sheets, lanes, s, mut out, w),
+        18 => sweep(dot, 18, a, note, sheets, lanes, s, mut out, w),
+        _ => sweep(dot, s.span, a, note, sheets, lanes, s, mut out, w),
+    }
+}
+
+@inline(never)
+priv fn sweep_pairs(a: [u8], note: [u8], sheets: [i32], lanes: u64, s: Sheet, mut out: [f32], w: u64) { sweep_span(.Pairs, a, note, sheets, lanes, s, mut out, w) }
+
+@inline(never)
+priv fn sweep_small(a: [u8], note: [u8], sheets: [i32], lanes: u64, s: Sheet, mut out: [f32], w: u64) { sweep_span(.Small, a, note, sheets, lanes, s, mut out, w) }
+
+@inline(never)
+priv fn sweep_signed(a: [u8], note: [u8], sheets: [i32], lanes: u64, s: Sheet, mut out: [f32], w: u64) { sweep_span(.Signed, a, note, sheets, lanes, s, mut out, w) }
+
+@inline(never)
+priv fn sweep_wide(a: [u8], note: [u8], sheets: [i32], lanes: u64, s: Sheet, mut out: [f32], w: u64) { sweep_span(.Wide, a, note, sheets, lanes, s, mut out, w) }
+
+/// Adds one run of weights to sixteen outputs. Every sheet of `lanes` lanes stands for sixteen
+/// columns, and the outputs lie `w` numbers apart.
+fn Dot.sweep(d: Dot, a: [u8], note: [u8], sheets: [i32], lanes: u64, s: Sheet, mut out: [f32], w: u64) {
+    match d {
+        .Pairs => sweep_pairs(a, note, sheets, lanes, s, mut out, w),
+        .Small => sweep_small(a, note, sheets, lanes, s, mut out, w),
+        .Signed => sweep_signed(a, note, sheets, lanes, s, mut out, w),
+        .Wide => sweep_wide(a, note, sheets, lanes, s, mut out, w),
+    }
+}
+
+/// Writes signed bytes as numbers of 16 bits, for the processors that need them.
+fn widen(from: [u8], mut to: [u8]) {
+    let i: u64 = 0
+    while i < from.len() {
+        std.simd.i16x16.store(std.simd.i16x16.widen_i8(std.simd.i8x16.load(from, i)), mut to, i * 2)
+        i += 16
+    }
+}
+
+/// Finds out which way of multiplying this processor is best at, by trying each one for a moment.
+pub fn fastest() -> Dot {
+    let a = Vec.filled<u8>(KC * SIDE * 2, 1)
+    let note = Vec.zeroed_u8(NOTE)
+    let sheets = Vec.filled<i32>(4 * KC * 16, 1)
+    let out = Vec.filled<f32>(SIDE * 32, 0.0)
+    let best = Dot.Small
+    let least = std.u64.MAX
+    for d in [Dot.Small, Dot.Pairs, Dot.Signed, Dot.Wide] {
+        let s = Sheet { size: 1, groups: KC / 4, span: 16, hop: 1 }
+        let lanes = s.lanes(d)
+        for _ in 0..8 {
+            let t0 = std.perf.now_ns()
+            d.sweep(a, note, sheets.view_of()[0..2 * lanes], lanes, s, mut out, 32)
+            let time = std.perf.now_ns() - t0
+            if time < least {
+                least = time
+                best = d
+            }
+        }
+    }
+    best
+}

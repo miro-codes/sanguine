@@ -16,6 +16,9 @@ blood pkg add github:miro-helmke/sanguine@v0.1.0
 and pin Blood itself to version 0.0.26 (`toolchain: "0.0.26"` in your `workspace.blood`). Another version may round
 differently, and then the same line no longer gives the same picture.
 
+**Build your program with `--lto thin`**, as in `blood build app.main --lto thin -o app`. On some processors it is several
+times faster that way. Add `BLOOD_CPU=native` in front if the program only has to run on your own computer.
+
 The library never touches files, the network or the clock. It takes bytes and returns bytes, so it runs anywhere.
 
 ## Draw a picture
@@ -93,7 +96,9 @@ weights and biases of one layer and points straight into the model file.
 |---|---|
 | `Weights.open(file)` | Opens any [safetensors](https://github.com/huggingface/safetensors) file with 32-bit weights, or a shrunken one. |
 | `weights.layer(name, count, outputs)` | The layer `name.weight` with `name.bias`, after checking the number of weights. |
-| `conv(x, layer, channels, window:, stride:, shift:, plus:, act:)` | A convolution to `channels` outputs. `shift` adds one number per channel, `plus` adds a whole tensor, `act` ends with `.Relu`, `.Silu` or `.QuickGelu`. |
+| `weights.table(name, rows, width)` | Rows to look up, such as the meaning of each word: `table.at(row, i)`. |
+| `squeeze(weight, outputs, window)` | Rounds 32-bit weights to bytes. You get the `weight` and the `scale` of a `Layer`. |
+| `conv(x, layer, channels, window:, stride:, zoom:, shift:, plus:, act:)` | A convolution to `channels` outputs. `stride: 2` halves the size, `zoom: 2` doubles it first. `shift` adds one number per channel, `plus` adds a whole tensor, `act` ends with `.Relu`, `.Silu` or `.QuickGelu`. |
 | `linear(x, layer, channels)` | A dense layer, applied to every pixel or word. |
 | `attention(q, k, v, heads:, tokens:, causal:)` | Every pixel or word of `q` looks at those of `k` and collects from `v`. |
 | `gate(x)` | One half of the channels times the GELU of the other half. |
@@ -105,7 +110,7 @@ weights and biases of one layer and points straight into the model file.
 For example, the block that most image models are built from, two convolutions with a shortcut around them:
 
 ```blood
-fn block(w: sanguine.Weights, name: str, x: sanguine.Tensor) -> sanguine.Tensor needs { std.tasks.Tasks } fails { sanguine.Problem } {
+fn block(w: sanguine.Weights, name: str, x: sanguine.Tensor) -> sanguine.Tensor needs { std.tasks.Tasks, sanguine.Memory } fails { sanguine.Problem } {
     let c = x.c
     let a = sanguine.group_norm(x, w.layer("$name.norm1", c, c)?, act: .Silu)
     let b = sanguine.conv(a, w.layer("$name.conv1", c * c * 9, c)?, c, window: 3)
@@ -114,9 +119,13 @@ fn block(w: sanguine.Weights, name: str, x: sanguine.Tensor) -> sanguine.Tensor 
 }
 ```
 
+**Threads and memory.** Put `provide { std.tasks.PoolTasks, sanguine.Memory.Shelf } { ... }` around your model. The first
+gives it all cores. The second hands out the memory for every result and takes it back when you say `x.done()`, so that the
+next layer can have it. Leaving out `done` costs a little time, nothing else.
+
 ## Make a model file
 
-`Shrinker` collects published files into one and rounds the large tables to 8 bits per weight:
+`Shrinker` collects published files into one and rounds the large layers to 8 bits per weight:
 
 ```blood
 let s = sanguine.Shrinker.new(500000000)
@@ -127,13 +136,14 @@ s.add("vae", sanguine.Weights.open(decoder)?, "encoder.")?
 let file = s.finish("{\"source\":\"where the weights come from\"}")?
 ```
 
-The last argument of `add` leaves out all tensors whose names start with it. The result is a safetensors file again, so
-other tools can open it. [app/fetch.blood](../app/fetch.blood) makes the model of the program this way.
+The last argument of `add` leaves out all tensors whose names start with it. `Weights.open` reads the result. It is laid
+out like a safetensors file, but the bytes of the large layers have an order of their own, so other tools cannot use it.
+[app/fetch.blood](../app/fetch.blood) makes the model of the program this way.
 
 ## JavaScript and WebAssembly
 
 Every [release](https://github.com/miro-helmke/sanguine/releases/latest) has a `sanguine-wasm.tar.gz` with
-`sanguine.wasm` (380 KB) and [sanguine.mjs](../web/sanguine.mjs):
+`sanguine.wasm` (640 KB) and [sanguine.mjs](../web/sanguine.mjs):
 
 ```js
 import { readFileSync } from 'node:fs'
@@ -144,11 +154,11 @@ const { width, height, rgb } = sanguine.draw('a red fox in the snow', { seed: 7,
 ```
 
 The pictures are the same as everywhere else, bit for bit. WebAssembly runs on one core here, so a 512x512 picture takes
-about a minute, and it needs about 700 MB of memory. `draw` blocks until it is done: in a browser, call it from a worker.
+about half a minute, and it needs about 700 MB of memory. `draw` blocks until it is done: in a browser, call it from a worker.
 
 To build it yourself:
 
 ```bash
-blood build web --target wasm32-unknown-unknown --emit cdylib -o sanguine.wasm
+blood build web --lto thin --target wasm32-unknown-unknown --emit cdylib -o sanguine.wasm
 node web/check.mjs sanguine.wasm ~/.cache/sanguine/sdxs-512.sanguine "a red fox in the snow" 7 256x256
 ```

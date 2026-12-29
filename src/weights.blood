@@ -4,12 +4,13 @@ namespace sanguine
 pub struct Problem { pub what: str }
 
 @derive(Copy)
-priv struct Place { from: u64, to: u64, bytes: bool, rows: u64 }
+priv struct Place { from: u64, to: u64, bytes: bool, rows: u64, window: u64 }
 
 /// The tensors of one safetensors file, by name. The numbers stay in the mapped file.
 pub struct Weights {
     data: [u8]
     places: Map<str, Place>
+    dot: Dot
 }
 
 /// Reads the table of contents: eight bytes of length, then JSON, then the numbers.
@@ -28,17 +29,18 @@ pub fn Weights.open(file: [u8]) -> Weights fails { Problem } {
             let at = f.value.field("data_offsets")?
             let (from, to) = (at.index(0)?.as_u64()?, at.index(1)?.as_u64()?)
             if from > to || to > data.len() { fail Problem { what: "$name lies outside the model file" } }
-            let rows: u64 = 1
+            // Outputs, channels, and for convolutions the two sides of the window.
+            let sides: [u64; 4] = [1; 4]
             let shape = f.value.field("shape")?
-            if shape.next_elem()? is .Some(n) { rows = n.as_u64()? }
-            places.insert(move name, Place { from, to, bytes: kind != "F32", rows })
+            for i in 0..4 { if shape.next_elem()? is .Some(n) { sides[i] = n.as_u64()? } }
+            places.insert(move name, Place { from, to, bytes: kind != "F32", rows: sides[0], window: sides[3] })
         }
     } catch {
         std.json.Bad { .. } => { fail Problem { what: "the model file's header is not valid JSON" } },
         std.Malformed { .. } => { fail Problem { what: "a tensor name is not UTF-8" } },
         _ => ?,
     }
-    Weights { data, places }
+    Weights { data, places, dot: fastest() }
 }
 
 pub fn Weights.names(w: Weights) -> Vec<str> {
@@ -49,7 +51,7 @@ pub fn Weights.names(w: Weights) -> Vec<str> {
 
 priv fn Weights.place(w: Weights, name: str) -> Place fails { Problem } {
     let .Some(p) = w.places.get_view_str(name) else { fail Problem { what: "$name is missing from the model file" } }
-    Place { from: p.from, to: p.to, bytes: p.bytes, rows: p.rows }
+    Place { from: p.from, to: p.to, bytes: p.bytes, rows: p.rows, window: p.window }
 }
 
 /// A tensor's bytes as they lie in the file.
@@ -58,28 +60,51 @@ pub fn Weights.raw(w: Weights, name: str) -> [u8] from { w } fails { Problem } {
     w.data[p.from..p.to]
 }
 
-/// The first number of a tensor's shape.
-pub fn Weights.rows(w: Weights, name: str) -> u64 fails { Problem } { w.place(name)?.rows }
+/// How many outputs a tensor has, and how wide its window is.
+pub fn Weights.shape(w: Weights, name: str) -> (u64, u64) fails { Problem } {
+    let p = w.place(name)?
+    (p.rows, p.window)
+}
 
 /// A layer with `count` weights and, if the file has them, `outputs` biases.
 pub fn Weights.layer(w: Weights, name: str, count: u64, outputs: u64) -> Layer from { w } fails { Problem } {
     let a = w.place("$name.weight")?
-    let none = Place { from: 0, to: 0, bytes: false, rows: 0 }
+    let none = Place { from: 0, to: 0, bytes: false, rows: 0, window: 1 }
     let (s, b) = (none, none)
-    let size = if a.bytes { count } else { count * 4 }
-    if a.bytes { s = w.place("$name.scale")? }
+    let (size, notes): (u64, u64) = (count * 4, 0)
+    if a.bytes {
+        s = w.place("$name.scale")?
+        let cut = Cut { channels: count / outputs / (a.window * a.window), size: a.window }
+        let blocks = (outputs + SIDE - 1) / SIDE
+        size = blocks * cut.bytes()
+        notes = blocks * cut.notes()
+    }
     if w.places.contains_str("$name.bias") { b = w.place("$name.bias")? }
-    let runs = (count / outputs + KC - 1) / KC * outputs
-    if a.to - a.from != size || (a.bytes && s.to - s.from != runs * 4) || (b.to != b.from && b.to - b.from != outputs * 4) {
+    if a.to - a.from != size || s.to - s.from != notes || (b.to != b.from && b.to - b.from != outputs * 4) {
         fail Problem { what: "$name does not have the expected size" }
     }
-    Layer { weight: w.data[a.from..a.to], scale: w.data[s.from..s.to], bias: w.data[b.from..b.to] }
+    Layer { weight: w.data[a.from..a.to], scale: w.data[s.from..s.to], bias: w.data[b.from..b.to], dot: w.dot }
 }
 
-/// One weight as a number, whichever way it is stored. `k` is the length of a row.
-pub fn Layer.at(l: Layer, row: u64, i: u64, k: u64) -> f32 {
-    if l.scale.len() == 0 { return number(l.weight, row * k + i) }
-    l.weight[row * k + i].to_i8().to_f32() * number(l.scale, row * ((k + KC - 1) / KC) + i / KC)
+/// Rows of numbers to look up, borrowed from the model file: what each word means, for example.
+@derive(Copy)
+pub struct Table { weight: [u8], scale: [u8], width: u64 }
+
+/// A table of `rows` rows with `width` numbers each.
+pub fn Weights.table(w: Weights, name: str, rows: u64, width: u64) -> Table from { w } fails { Problem } {
+    let a = w.place("$name.weight")?
+    let s = if a.bytes { w.place("$name.scale")? } else { a }
+    let (size, factors): (u64, u64) = if a.bytes { (1, (width + KC - 1) / KC) } else { (4, width) }
+    if a.to - a.from != rows * width * size || s.to - s.from != rows * factors * 4 {
+        fail Problem { what: "$name does not have the expected size" }
+    }
+    Table { weight: w.data[a.from..a.to], scale: if a.bytes { w.data[s.from..s.to] } else { w.data[0..0] }, width }
+}
+
+/// Number `i` of a row.
+pub fn Table.at(t: Table, row: u64, i: u64) -> f32 {
+    if t.scale.len() == 0 { return number(t.weight, row * t.width + i) }
+    t.weight[row * t.width + i].to_i8().to_f32() * number(t.scale, row * ((t.width + KC - 1) / KC) + i / KC)
 }
 
 test "a safetensors file opens and lends its numbers" {
@@ -92,11 +117,12 @@ test "a safetensors file opens and lends its numbers" {
     file.push_u32_le(0.5f32.to_bits())
     let w = Weights.open(file)?
     let a = w.layer("a", 2, 1)?
-    assert a.at(0, 1, 2) == -2.0
+    assert number(a.weight, 1) == -2.0
     assert number(a.bias, 0) == 0.25
-    let b = w.layer("b", 2, 1)?
-    assert b.at(0, 0, 2) == 1.0
-    assert b.at(0, 1, 2) == -1.5
+    assert w.table("a", 1, 2)?.at(0, 1) == -2.0
+    let b = w.table("b", 1, 2)?
+    assert b.at(0, 0) == 1.0
+    assert b.at(0, 1) == -1.5
     let missing = try {
         let _ = w.layer("c", 2, 1)?
         false

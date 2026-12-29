@@ -18,17 +18,29 @@ stop() {
     exit 1
 }
 
+# Does the processor have all of these abilities?
+has() {
+    for ability in "$@"; do grep -qw "$ability" /proc/cpuinfo || return 1; done
+}
+
 command -v curl >/dev/null || stop "this needs the program curl"
 
 case "$(uname -s) $(uname -m)" in
 "Linux x86_64")
     name=linux-x86_64
-    # Processors from before about 2013 lack the instructions that make Sanguine fast.
-    for feature in avx2 bmi2 fma movbe; do
-        grep -qw "$feature" /proc/cpuinfo || name=linux-x86_64-compatible
-    done
+    if has avx512f avx512bw avx512cd avx512dq avx512vl avx512_vnni; then
+        # Multiplies 64 bytes at once, twice as many as the others.
+        name=linux-x86_64-avx512
+    elif ! has avx2 bmi1 bmi2 fma f16c movbe; then
+        # From before about 2013.
+        name=linux-x86_64-compatible
+    fi
     ;;
-"Linux aarch64" | "Linux arm64") name=linux-arm64 ;;
+"Linux aarch64" | "Linux arm64")
+    name=linux-arm64
+    # From before about 2018, such as the Raspberry Pi 4.
+    has asimddp asimdrdm atomics || name=linux-arm64-compatible
+    ;;
 "Darwin arm64") name=macos-arm64 ;;
 "Darwin x86_64")
     name=macos-x86_64

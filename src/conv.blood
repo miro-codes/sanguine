@@ -1,7 +1,6 @@
 namespace sanguine
 
 /// Everything a thread needs to work on some rows of one convolution.
-@derive(Copy)
 priv struct Job {
     xs: [f32]
     c: u64
@@ -10,19 +9,30 @@ priv struct Job {
     layer: Layer
     shift: [f32]
     plus: [f32]
-    out_c: u64
+    outs: u64
     out_w: u64
     size: u64
     stride: u64
+    zoom: u64
 }
 
-/// Sixteen numbers of one input row, fetched one by one: at the border, and for strides.
+/// Sixteen numbers of one input row at the border of the picture, where zeros surround it, or two
+/// columns apart for strides.
 @inline(never)
 priv fn edge(row: [f32], x0: u64, kx: u64, pad: u64, stride: u64) -> Lane16 {
     let t: [f32; 16] = [0.0; 16]
-    for i in 0..16 {
-        let at = (x0 + i) * stride + kx
-        if at >= pad && at - pad < row.len() { t[i] = row[at - pad] }
+    if stride == 1 {
+        let skip = std.num.min(16, std.num.max(pad, x0 + kx) - (x0 + kx))
+        let from = x0 + kx + skip - pad
+        if from < row.len() {
+            let n = std.num.min(16 - skip, row.len() - from)
+            let _ = std.slice.copy_from(mut t[skip..skip + n], row[from..from + n])
+        }
+    } else {
+        for i in 0..16 {
+            let at = (x0 + i) * stride + kx
+            if at >= pad && at - pad < row.len() { t[i] = row[at - pad] }
+        }
     }
     Lane16 { lo: std.simd.f32x8.load_slice(t, 0), hi: std.simd.f32x8.load_slice(t, 8) }
 }
@@ -67,102 +77,150 @@ fn narrow(a: [u8], stride: u64, n: u64, b: [Lane16], mut c: [f32], cs: u64, widt
     for r in 0..n { for i in 0..width { c[r * cs + i] = t[r * 16 + i] } }
 }
 
-/// Turns signed bytes back into weights: `dst` receives `q.len()` little-endian `f32`.
-priv fn unpack(q: [u8], factor: f32, mut dst: [u8]) {
-    let f = splat(factor)
-    let i: u64 = 0
-    while i + 16 <= q.len() {
-        let t: [u8; 32] = [0; 32]
-        std.simd.i16x16.store(std.simd.i16x16.widen_i8(std.simd.i8x16.load(q, i)), mut t, 0)
-        let lo = std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.load(t, 0)))
-        let hi = std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.load(t, 16)))
-        std.simd.f32x8.store(lo * f, mut dst, i * 4)
-        std.simd.f32x8.store(hi * f, mut dst, i * 4 + 32)
-        i += 16
-    }
-    while i < q.len() {
-        std.bytes.store_u32_le_slice(mut dst, i * 4, (q[i].to_i8().to_f32() * factor).to_bits())
-        i += 1
-    }
+/// Bias and shift of output `o`, where its sum starts.
+priv fn Job.start(job: Job, o: u64) -> f32 {
+    let sum: f32 = 0.0
+    if o < job.outs && job.layer.bias.len() > 0 { sum = number(job.layer.bias, o) }
+    if o < job.outs && job.shift.len() > 0 { sum += job.shift[o] }
+    sum
 }
 
-/// Reads one byte of every cache line, so that the memory is on its way before it is needed.
-priv fn announce(bytes: [u8], from: u64, count: u64) {
-    let at = from
-    while at < from + count {
-        let _ = std.u8.black_box(bytes[at])
-        at += 64
-    }
-}
-
-/// Panels of sixteen columns whose lined-up inputs are kept at once: small enough for the second-level
-/// cache of every common processor.
-const TILE: u64 = 8
-
-/// Computes the output channels from `from_o` on for the rows from `from_y` on: bias, shift and sum.
-/// `part` holds row after row, and `outs` channels in each.
-priv fn work(job: Job, from_y: u64, from_o: u64, outs: u64, mut part: [f32]) {
-    let w = job.out_w
+/// Computes the rows from `from_y` on for a layer with weights in `f32`: bias, shift and sum.
+priv fn work(job: Job, from_y: u64, mut part: [f32]) {
+    let (w, outs) = (job.out_w, job.outs)
     let rows = part.len() / (outs * w)
-    for r in 0..rows {
-        for o in 0..outs {
-            let start: f32 = 0.0
-            if job.layer.bias.len() > 0 { start = number(job.layer.bias, from_o + o) }
-            if job.shift.len() > 0 { start += job.shift[from_o + o] }
-            let at = (r * outs + o) * w
-            std.slice.fill(mut part[at..at + w], start)
-        }
-    }
-    let across = (w + 15) / 16
     let depth = job.size * job.size
     let k = job.c * depth
-    let runs = (k + KC - 1) / KC
-    let panels = Vec.filled<Lane16>(rows * std.num.min(TILE, across) * std.num.min(KC, k), Lane16.zero())
-    let strip = Vec.zeroed_u8(if job.layer.scale.len() > 0 { 6 * KC * 4 } else { 0 })
-    let j0: u64 = 0
-    while j0 < across {
-        let wide = std.num.min(TILE, across - j0)
-        for run in 0..runs {
-            let p = run * KC
-            let n = std.num.min(KC, k - p)
-            for r in 0..rows {
-                for j in 0..wide {
-                    let at = (r * wide + j) * n
-                    pack(job, from_y + r, (j0 + j) * 16, p / depth, mut panels.slice_mut(at, at + n))
-                }
-            }
-            let o: u64 = 0
-            while o < outs {
-                let m = std.num.min(6, outs - o)
-                let packed = job.layer.scale.len() > 0
-                if packed {
-                    for i in 0..m {
-                        let row = from_o + o + i
-                        let q = job.layer.weight[row * k + p..row * k + p + n]
-                        unpack(q, number(job.layer.scale, row * runs + run), mut strip.slice_mut(i * n * 4, (i + 1) * n * 4))
-                    }
-                    for i in m..std.num.min(m + 6, outs - o) { announce(job.layer.weight, (from_o + o + i) * k + p, n) }
-                }
-                let row = from_o + o
-                let a = if packed { strip.view_of() } else { job.layer.weight[(row * k + p) * 4..(row + m) * k * 4] }
-                let stride = if packed { n * 4 } else { k * 4 }
-                for r in 0..rows {
-                    for j in 0..wide {
-                        let at = (r * wide + j) * n
-                        let panel = panels.view_of()[at..at + n]
-                        let x = (j0 + j) * 16
-                        let to = (r * outs + o) * w + x
-                        if x + 16 <= w {
-                            multiply(a, stride, m, panel, mut part[to..], w)
-                        } else {
-                            narrow(a, stride, m, panel, mut part[to..], w, w - x)
-                        }
+    for r in 0..rows { for o in 0..outs { std.slice.fill(mut part[(r * outs + o) * w..(r * outs + o + 1) * w], job.start(o)) } }
+    let panel = Vec.filled<Lane16>(std.num.min(KC, k), Lane16.zero())
+    let p: u64 = 0
+    while p < k {
+        let n = std.num.min(KC, k - p)
+        for r in 0..rows {
+            let x: u64 = 0
+            while x < w {
+                pack(job, from_y + r, x, p / depth, mut panel.slice_mut(0, n))
+                let a = job.layer.weight[p * 4..]
+                let to = r * outs * w + x
+                if x + 16 <= w {
+                    multiply(a, k * 4, outs, panel.view_of()[0..n], mut part[to..], w)
+                } else {
+                    let o: u64 = 0
+                    while o < outs {
+                        let m = std.num.min(6, outs - o)
+                        narrow(a[o * k * 4..], k * 4, m, panel.view_of()[0..n], mut part[to + o * w..], w, w - x)
+                        o += m
                     }
                 }
-                o += m
+                x += 16
             }
         }
-        j0 += wide
+        p += n
+    }
+}
+
+/// How the inputs of a layer with weights in bytes are kept: one sheet for each part of the channels
+/// and each sixteen columns of the output.
+@derive(Copy)
+priv struct Plan { cut: Cut, dot: Dot, span: u64, lanes: u64, across: u64 }
+
+priv fn Job.plan(job: Job) -> Plan {
+    let cut = Cut { channels: job.c, size: job.size }
+    // Neighbouring outputs share most of their inputs. Only strides keep them apart.
+    let span = if job.stride == 1 { 15 + job.size } else { 16 * job.size }
+    let plan = Plan { cut, dot: job.layer.dot, span, lanes: 0, across: (job.out_w + 15) / 16 }
+    plan.lanes = job.sheet(plan, 0).lanes(plan.dot)
+    plan
+}
+
+/// What the sheets of one part of the channels look like.
+priv fn Job.sheet(job: Job, p: Plan, part: u64) -> Sheet {
+    Sheet { size: job.size, groups: p.cut.groups(part), span: p.span, hop: if job.stride == 1 { 1 } else { 16 } }
+}
+
+/// Lanes for one row of the input.
+priv fn Plan.row(p: Plan) -> u64 { p.cut.parts() * p.across * p.lanes }
+
+/// Copies the inputs of one sheet, `span` for each of `n` channels, where they do not simply lie side
+/// by side: zeros surround the picture, and a stride skips columns.
+priv fn fetch(job: Job, row: [f32], w: u64, first: u64, n: u64, x0: u64, span: u64, mut to: [f32]) {
+    let pad = job.size / 2
+    for c in 0..n {
+        let from = row[(first + c) * w..(first + c + 1) * w]
+        let line = c * span
+        if job.stride == 1 {
+            let skip = if x0 < pad { pad - x0 } else { 0 }
+            let at = x0 + skip - pad
+            let count = if at < w { std.num.min(span - skip, w - at) } else { 0 }
+            std.slice.fill(mut to[line..line + span], 0.0)
+            let _ = std.slice.copy_from(mut to[line + skip..line + skip + count], from[at..at + count])
+            continue
+        }
+        for i in 0..span {
+            let x = (x0 + i % 16) * job.stride + i / 16
+            to[line + i] = if x >= pad && x - pad < w { from[x - pad] } else { 0.0 }
+        }
+    }
+}
+
+/// Turns one row of the input, `w` numbers for each channel, into sheets of bytes.
+priv fn prepare_row(job: Job, p: Plan, row: [f32], w: u64, mut to: [i32]) {
+    let pad = job.size / 2
+    let line = Vec.filled<f32>(p.cut.width(0) * p.span, 0.0)
+    for part in 0..p.cut.parts() {
+        let (first, n) = (part * p.cut.most(), p.cut.width(part))
+        for j in 0..p.across {
+            let x0 = j * 16
+            let at = (part * p.across + j) * p.lanes
+            if job.stride == 1 && x0 >= pad && x0 + 16 + pad <= w {
+                p.dot.measure(row[first * w + x0 - pad..], w, n, p.span, mut to[at..at + p.lanes])
+            } else {
+                fetch(job, row, w, first, n, x0, p.span, mut line)
+                p.dot.measure(line, p.span, n, p.span, mut to[at..at + p.lanes])
+            }
+        }
+    }
+}
+
+/// Turns row `y` of the input into sheets of bytes, each number `zoom` times side by side.
+priv fn prepare(job: Job, p: Plan, y: u64, mut to: [i32]) {
+    let row = job.xs[y * job.c * job.w..(y + 1) * job.c * job.w]
+    if job.zoom == 1 {
+        prepare_row(job, p, row, job.w, mut to)
+        return
+    }
+    let wide = Vec.filled<f32>(row.len() * job.zoom, 0.0)
+    for i in 0..row.len() { for z in 0..job.zoom { wide[i * job.zoom + z] = row[i] } }
+    prepare_row(job, p, wide, job.w * job.zoom, mut to)
+}
+
+/// Computes sixteen outputs, from `block * 16` on, for the rows from `from_y` on: bias, shift and sum.
+///
+/// `part` holds row after row, sixteen outputs in each, `wide` numbers apart. `sheets` keeps the last
+/// `kept` rows of the input. `room` is for weights that this processor wants in 16 bits.
+priv fn press(job: Job, p: Plan, sheets: [i32], kept: u64, block: u64, from_y: u64, mut part: [f32], wide: u64, mut room: [u8]) {
+    let (size, pad) = (job.size, job.size / 2)
+    let rows = part.len() / (SIDE * wide)
+    for r in 0..rows { for o in 0..SIDE {
+        std.slice.fill(mut part[(r * SIDE + o) * wide..(r * SIDE + o + 1) * wide], job.start(block * SIDE + o))
+    } }
+    let across = p.across * p.lanes
+    for i in 0..p.cut.parts() {
+        let sheet = job.sheet(p, i)
+        let bytes = sheet.groups * size * SIDE * 4
+        for ky in 0..size {
+            let at = p.cut.at(block, i, ky)
+            let a = job.layer.weight[at..at + bytes]
+            if p.dot.lines() == 2 { widen(a, mut room[0..bytes * 2]) }
+            let note = p.cut.note(block, i, ky)
+            for r in 0..rows {
+                let y = (from_y + r) * job.stride + ky
+                if y < pad || (y - pad) / job.zoom >= job.h { continue }
+                let from = ((y - pad) / job.zoom % kept * p.cut.parts() + i) * across
+                p.dot.sweep(if p.dot.lines() == 2 { room[0..bytes * 2] } else { a }, job.layer.scale[note..note + NOTE],
+                    sheets[from..from + across], p.lanes, sheet, mut part[r * SIDE * wide..(r + 1) * SIDE * wide], wide)
+            }
+        }
     }
 }
 
@@ -181,6 +239,8 @@ pub struct Conv {
     pub window: u64 = 1
     /// 2 halves the picture's size.
     pub stride: u64 = 1
+    /// 2 doubles the picture's size first, as `upsample` does.
+    pub zoom: u64 = 1
     /// One number per output channel, added like a bias.
     pub shift: [f32] = NONE
     /// A tensor's numbers, added before the activation: the shortcut of a residual block.
@@ -190,63 +250,125 @@ pub struct Conv {
 
 /// A convolution to `channels` output channels.
 ///
-/// output = act(bias + shift + sum of weight * input + plus). The sum runs over input channel, window
-/// row, window column, strictly in that order, however many threads share the work.
-pub fn conv(x: Tensor, layer: Layer, channels: u64, how: Conv = Conv {}) -> Tensor needs { std.tasks.Tasks } {
-    let out = Tensor.zeros(channels, x.h / how.stride, x.w / how.stride)
-    let w = out.w
+/// output = act(bias + shift + sum of weight * input + plus). With weights in `f32`, the sum runs over
+/// input channel, window row, window column, strictly in that order. With weights in bytes, the inputs
+/// become bytes as well, the sum over each run of weights is exact, and the runs are added in order.
+/// Either way, the result does not depend on how many threads share the work.
+pub fn conv(x: Tensor, layer: Layer, channels: u64, how: Conv = Conv {}) -> Tensor needs { std.tasks.Tasks, Memory } {
+    if layer.scale.len() == 0 && how.zoom > 1 {
+        return conv(upsample(x), layer, channels, Conv { window: how.window, stride: how.stride, shift: how.shift, plus: how.plus, act: how.act })
+    }
+    let out = Tensor.unset(channels, x.h * how.zoom / how.stride, x.w * how.zoom / how.stride)
     let job = Job {
         xs: x.data.view_of(), c: x.c, h: x.h, w: x.w, layer, shift: how.shift, plus: how.plus,
-        out_c: channels, out_w: w, size: how.window, stride: how.stride,
+        outs: channels, out_w: out.w, size: how.window, stride: how.stride, zoom: how.zoom,
     }
-    if out.h == 1 {
-        // A single row, such as a sentence: share out the channels.
-        let some: u64 = 96
-        std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), some * w) { i, mut part =>
-            work(job, 0, i * some, part.len() / w, mut part)
-            finish(job, i * some * w, mut part, how.act)
-        }
-        return out
-    }
-    let row = channels * w
     if layer.scale.len() == 0 {
-        // Few weights: every task takes some rows, and all the weights.
-        let rows = std.num.max(1, 64 / w)
-        std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), rows * row) { i, mut part =>
-            work(job, i * rows, 0, channels, mut part)
-            finish(job, i * rows * row, mut part, how.act)
+        let some = std.num.max(1, 64 / out.w)
+        let row = channels * out.w
+        std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), some * row) { i, mut part =>
+            work(job, i * some, mut part)
+            finish(job, i * some * row, mut part, how.act)
         }
         return out
     }
-    // Many weights, and reading them is slow: every task takes a tile of some rows and some channels,
-    // so that it reads its share of the weights only once for as many pixels as the cache can hold.
-    let rows = std.num.min(out.h, std.num.max(1, TILE * 16 / w))
-    let bands = (out.h + rows - 1) / rows
-    // About three tiles for each thread, so that none waits long for the last one. The numbers in the
-    // result are the same for every way to share out the work.
-    let share = channels * bands / (3 * std.tasks.Tasks.width()) / 6 * 6
-    let some = std.num.min(channels, std.num.max(48, std.num.min(384, share)))
-    let columns = (channels + some - 1) / some
-    let tile = rows * some * w
-    let tiles = Vec.filled<f32>(bands * columns * tile, 0.0)
-    std.tasks.par_for_chunks_mut(mut tiles.view_of_mut(), tile) { i, mut part =>
-        let (y, o) = (i / columns * rows, i % columns * some)
-        let (tall, outs) = (std.num.min(rows, out.h - y), std.num.min(some, channels - o))
-        work(job, y, o, outs, mut part[0..tall * outs * w])
-    }
-    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), row) { y, mut part =>
-        for column in 0..columns {
-            let o = column * some
-            let n = std.num.min(some, channels - o) * w
-            let from = (y / rows * columns + column) * tile + y % rows * n
-            let _ = std.slice.copy_from(mut part[o * w..o * w + n], tiles.view_of()[from..from + n])
-        }
-        finish(job, y * row, mut part, how.act)
-    }
+    if layer.weight.len() <= FEW { conv_by_rows(job, mut out, how.act) } else { conv_by_tiles(job, mut out, how.act) }
     out
 }
 
+/// Layers with fewer bytes of weights than this stay in every thread's own cache.
+const FEW: u64 = 65536
+
+/// Few weights, many pixels: every task takes some rows. It keeps the inputs of the last few rows only.
+priv fn conv_by_rows(job: Job, mut out: Tensor, act: Act) needs { std.tasks.Tasks, Memory } {
+    let p = job.plan()
+    let (w, outs, size) = (out.w, out.c, job.size)
+    let row = outs * w
+    let blocks = (outs + SIDE - 1) / SIDE
+    let wide = p.across * 16
+    // A band's first rows of inputs are prepared twice, so bands must not be too thin.
+    let some = std.num.min(8, std.num.max(1, out.h / std.tasks.Tasks.width()))
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), some * row) { i, mut part =>
+        let sheets = Memory.wholes(size * p.row())
+        let room = Vec.zeroed_u8(p.cut.groups(0) * size * SIDE * 8)
+        let line = Vec.filled<f32>(SIDE * wide, 0.0)
+        let pad = size / 2
+        let top = i * some * job.stride
+        let next = if top < pad { 0 } else { (top - pad) / job.zoom }
+        for r in 0..part.len() / row {
+            let last = std.num.min(job.h - 1, ((i * some + r) * job.stride + size - 1 - pad) / job.zoom)
+            while next <= last {
+                prepare(job, p, next, mut sheets.slice_mut(next % size * p.row(), (next % size + 1) * p.row()))
+                next += 1
+            }
+            for block in 0..blocks {
+                let to = (r * outs + block * SIDE) * w
+                if wide == w && (block + 1) * SIDE <= outs {
+                    press(job, p, sheets, size, block, i * some + r, mut part[to..to + SIDE * w], w, mut room)
+                    continue
+                }
+                press(job, p, sheets, size, block, i * some + r, mut line, wide, mut room)
+                for o in 0..std.num.min(SIDE, outs - block * SIDE) {
+                    let _ = std.slice.copy_from(mut part[to + o * w..to + (o + 1) * w], line[o * wide..o * wide + w])
+                }
+            }
+        }
+        finish(job, i * some * row, mut part, act)
+        Memory.keep_wholes(move sheets)
+    }
+}
+
+/// Bytes of prepared inputs that a tile goes through again and again. They should stay in the
+/// second-level cache.
+const NEAR: u64 = 262144
+
+/// Many weights: all inputs are prepared first, then every task takes some rows of some outputs.
+priv fn conv_by_tiles(job: Job, mut out: Tensor, act: Act) needs { std.tasks.Tasks, Memory } {
+    let p = job.plan()
+    let (w, h, outs, size) = (out.w, out.h, out.c, job.size)
+    let threads = std.tasks.Tasks.width()
+    let sheets = Memory.wholes(job.h * p.row())
+    let few = std.num.max(1, job.h / (4 * threads))
+    std.tasks.par_for_chunks_mut(mut sheets.slice_mut(0, job.h * p.row()), few * p.row()) { i, mut part =>
+        for r in 0..part.len() / p.row() { prepare(job, p, i * few + r, mut part[r * p.row()..(r + 1) * p.row()]) }
+    }
+    let blocks = (outs + SIDE - 1) / SIDE
+    let wide = p.across * 16
+    let rows = std.num.min(h, std.num.max(4, NEAR / (p.row() * 4)))
+    let bands = (h + rows - 1) / rows
+    // Many tiles for each thread, so that none waits long for the last one, but none for a trifle.
+    let trifle = 1000000 / (job.c * size * size * SIDE * rows * wide) + 1
+    let some = std.num.min(blocks, std.num.max(trifle, blocks * bands / (16 * threads)))
+    let columns = (blocks + some - 1) / some
+    let tile = some * rows * SIDE * wide
+    let tiles = Memory.room(bands * columns * tile)
+    std.tasks.par_for_chunks_mut(mut tiles.slice_mut(0, bands * columns * tile), tile) { i, mut part =>
+        let room = Vec.zeroed_u8(p.cut.groups(0) * size * SIDE * 8)
+        let from_y = i / columns * rows
+        let tall = std.num.min(rows, h - from_y)
+        for b in 0..std.num.min(some, blocks - i % columns * some) {
+            let to = b * rows * SIDE * wide
+            press(job, p, sheets, job.h, i % columns * some + b, from_y, mut part[to..to + tall * SIDE * wide], wide, mut room)
+        }
+    }
+    Memory.keep_wholes(move sheets)
+    let row = outs * w
+    let many = std.num.max(1, h / (4 * threads))
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), many * row) { i, mut part =>
+        for r in 0..part.len() / row {
+            let y = i * many + r
+            for o in 0..outs {
+                let block = o / SIDE
+                let from = (y / rows * columns + block / some) * tile + ((block % some * rows + y % rows) * SIDE + o % SIDE) * wide
+                let _ = std.slice.copy_from(mut part[(r * outs + o) * w..(r * outs + o + 1) * w], tiles.view_of()[from..from + w])
+            }
+        }
+        finish(job, i * many * row, mut part, act)
+    }
+    Memory.keep(move tiles)
+}
+
 /// A matrix product per pixel, the `Linear` layer of a transformer: a convolution that sees one pixel.
-pub fn linear(x: Tensor, layer: Layer, channels: u64) -> Tensor needs { std.tasks.Tasks } {
+pub fn linear(x: Tensor, layer: Layer, channels: u64) -> Tensor needs { std.tasks.Tasks, Memory } {
     conv(x, layer, channels)
 }

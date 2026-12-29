@@ -66,6 +66,6 @@ test "a whole picture has the same fingerprint as on every other computer" {
         defer close(move file)
         let model = sanguine.Model.open(file.view_of())?
         let picture = model.draw("a red fox sitting in a snowy forest", seed: 7, width: 128, height: 64)?
-        assert picture.fingerprint() == "9fac8ea1bfa83ef0"
+        assert picture.fingerprint() == "80e7ebd85ad2b407"
     }
 }

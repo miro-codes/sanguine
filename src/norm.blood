@@ -55,7 +55,7 @@ pub struct Norm { pub eps: f32 = 0.00001, pub act: Act = .Keep }
 
 /// Brings each of 32 channel groups to mean 0 and spread 1, scales and shifts every channel, then
 /// applies the activation.
-pub fn group_norm(x: Tensor, layer: Layer, how: Norm = Norm {}) -> Tensor needs { std.tasks.Tasks } {
+pub fn group_norm(x: Tensor, layer: Layer, how: Norm = Norm {}) -> Tensor needs { std.tasks.Tasks, Memory } {
     let xs = x.data.view_of()
     let row = x.c * x.w
     let group = row / GROUPS
@@ -75,7 +75,7 @@ pub fn group_norm(x: Tensor, layer: Layer, how: Norm = Norm {}) -> Tensor needs 
         }
     }
     let spread = total(parts, GROUPS, count)
-    let out = Tensor.zeros(x.c, x.h, x.w)
+    let out = Tensor.unset(x.c, x.h, x.w)
     let per = x.c / GROUPS
     let w = x.w
     std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), row) { y, mut part =>
@@ -98,8 +98,8 @@ pub fn group_norm(x: Tensor, layer: Layer, how: Norm = Norm {}) -> Tensor needs 
 }
 
 /// The same per pixel, over all its channels.
-pub fn layer_norm(x: Tensor, layer: Layer) -> Tensor needs { std.tasks.Tasks } {
-    let out = Tensor.zeros(x.c, x.h, x.w)
+pub fn layer_norm(x: Tensor, layer: Layer) -> Tensor needs { std.tasks.Tasks, Memory } {
+    let out = Tensor.unset(x.c, x.h, x.w)
     let xs = x.data.view_of()
     let (channels, w) = (x.c, x.w)
     std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), channels * w) { y, mut part =>

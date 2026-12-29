@@ -54,23 +54,23 @@ pub struct Attention {
 ///
 /// score(n, m) = sum over d of k[d][m] * q[d][n], per head; weights = softmax(score / sqrt(depth));
 /// output[d][n] = sum over m of v[d][m] * weight(n, m). Both sums run in index order.
-pub fn attention(q: Tensor, k: Tensor, v: Tensor, how: Attention = Attention {}) -> Tensor needs { std.tasks.Tasks } {
+pub fn attention(q: Tensor, k: Tensor, v: Tensor, how: Attention = Attention {}) -> Tensor needs { std.tasks.Tasks, Memory } {
     let (channels, kw) = (q.c, k.w)
     let heads = how.heads
     let causal = how.causal
     let tokens = if how.tokens == 0 { k.h * k.w } else { how.tokens }
     let (ks, vs, qs) = (k.data.view_of(), v.data.view_of(), q.data.view_of())
     // Keys by token, values by channel: the kernel wants both as rows.
-    let keys = Vec.zeroed_u8(tokens * channels * 4)
-    std.tasks.par_for_chunks_mut(mut keys.view_of_mut(), kw * channels * 4) { y, mut part =>
+    let keys = Memory.bytes(tokens * channels * 4)
+    std.tasks.par_for_chunks_mut(mut keys.slice_mut(0, tokens * channels * 4), kw * channels * 4) { y, mut part =>
         for x in 0..part.len() / (channels * 4) {
             for c in 0..channels {
                 std.bytes.store_u32_le_slice(mut part, (x * channels + c) * 4, ks[(y * channels + c) * kw + x].to_bits())
             }
         }
     }
-    let values = Vec.zeroed_u8(tokens * channels * 4)
-    std.tasks.par_for_chunks_mut(mut values.view_of_mut(), tokens * 4 * 16) { block, mut part =>
+    let values = Memory.bytes(tokens * channels * 4)
+    std.tasks.par_for_chunks_mut(mut values.slice_mut(0, tokens * channels * 4), tokens * 4 * 16) { block, mut part =>
         for i in 0..part.len() / (tokens * 4) {
             let c = block * 16 + i
             for m in 0..tokens {
@@ -82,10 +82,11 @@ pub fn attention(q: Tensor, k: Tensor, v: Tensor, how: Attention = Attention {})
     let w = q.w
     let depth = channels / heads
     let scale = 1.0 / depth.to_f32().sqrt()
-    let out = Tensor.zeros(channels, q.h, w)
+    let out = Tensor.unset(channels, q.h, w)
     // One row of pixels per task, or one head if there is only one row.
     let some = if q.h == 1 { 1 } else { heads }
     std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), some * depth * w) { i, mut part =>
+        std.slice.fill(mut part, 0.0)
         let y = i * some / heads
         let query = Vec.filled<Lane16>(depth, Lane16.zero())
         let mix = Vec.filled<Lane16>(tokens, Lane16.zero())
@@ -127,12 +128,14 @@ pub fn attention(q: Tensor, k: Tensor, v: Tensor, how: Attention = Attention {})
             }
         }
     }
+    Memory.keep_bytes(move keys)
+    Memory.keep_bytes(move values)
     out
 }
 
 /// GEGLU: the first half of the channels, each multiplied by GELU of its partner in the second half.
-pub fn gate(x: Tensor) -> Tensor needs { std.tasks.Tasks } {
-    let out = Tensor.zeros(x.c / 2, x.h, x.w)
+pub fn gate(x: Tensor) -> Tensor needs { std.tasks.Tasks, Memory } {
+    let out = Tensor.unset(x.c / 2, x.h, x.w)
     let xs = x.data.view_of()
     let half = x.c / 2 * x.w
     std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), half) { y, mut part =>

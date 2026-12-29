@@ -1,0 +1,86 @@
+namespace sanguine
+
+/// Where layers get the memory for their results.
+///
+/// A picture needs more than a gigabyte of results, one after the other, but only a small part of
+/// them at any moment. Asking the system for each one and giving it back takes time.
+///
+/// What you get can have anything in it: whoever asks has to write every number before reading it.
+pub shareable service Memory default Memory.Fresh {
+    /// Exactly `n` numbers, for a tensor.
+    fn numbers(n: u64) -> Vec<f32>
+    /// At least `n` numbers, for a step in between.
+    fn room(n: u64) -> Vec<f32>
+    /// At least `n` whole numbers.
+    fn wholes(n: u64) -> Vec<i32>
+    /// At least `n` bytes.
+    fn bytes(n: u64) -> Vec<u8>
+    /// Takes back what nobody needs any more.
+    fn keep(move used: Vec<f32>)
+    fn keep_wholes(move used: Vec<i32>)
+    fn keep_bytes(move used: Vec<u8>)
+}
+
+/// Asks the system every time.
+pub layer Memory.Fresh: Memory {
+    fn numbers(n: u64) -> Vec<f32> { Vec.filled<f32>(n, 0.0) }
+    fn room(n: u64) -> Vec<f32> { Vec.filled<f32>(n, 0.0) }
+    fn wholes(n: u64) -> Vec<i32> { Vec.filled<i32>(n, 0) }
+    fn bytes(n: u64) -> Vec<u8> { Vec.zeroed_u8(n) }
+    fn keep(move used: Vec<f32>) { let _ = move used }
+    fn keep_wholes(move used: Vec<i32>) { let _ = move used }
+    fn keep_bytes(move used: Vec<u8>) { let _ = move used }
+}
+
+/// Keeps what comes back for the next one. The layers of a model ask for the same few sizes again
+/// and again.
+pub layer Memory.Shelf: Memory {
+    let of_numbers: std.sync.Mutex<Vec<Vec<f32>>> = std.sync.Mutex.new(Vec.new<Vec<f32>>())
+    let of_wholes: std.sync.Mutex<Vec<Vec<i32>>> = std.sync.Mutex.new(Vec.new<Vec<i32>>())
+    let of_bytes: std.sync.Mutex<Vec<Vec<u8>>> = std.sync.Mutex.new(Vec.new<Vec<u8>>())
+    fn numbers(n: u64) -> Vec<f32> {
+        let used = of_numbers.with({ mut all => pick(mut all, n, n) })
+        if used.len() == n { used } else { Vec.filled<f32>(n, 0.0) }
+    }
+    fn room(n: u64) -> Vec<f32> {
+        let used = of_numbers.with({ mut all => pick(mut all, n, std.u64.MAX) })
+        if used.len() >= n { used } else { Vec.filled<f32>(n, 0.0) }
+    }
+    fn wholes(n: u64) -> Vec<i32> {
+        let used = of_wholes.with({ mut all => pick(mut all, n, std.u64.MAX) })
+        if used.len() >= n { used } else { Vec.filled<i32>(n, 0) }
+    }
+    fn bytes(n: u64) -> Vec<u8> {
+        let used = of_bytes.with({ mut all => pick(mut all, n, std.u64.MAX) })
+        if used.len() >= n { used } else { Vec.zeroed_u8(n) }
+    }
+    fn keep(move used: Vec<f32>) { of_numbers.with({ mut all => all.push(move used) }) }
+    fn keep_wholes(move used: Vec<i32>) { of_wholes.with({ mut all => all.push(move used) }) }
+    fn keep_bytes(move used: Vec<u8>) { of_bytes.with({ mut all => all.push(move used) }) }
+}
+
+/// Takes the shortest one with `n` to `most` entries, or else an empty one.
+priv fn pick<T>(mut all: Vec<Vec<T>>, n: u64, most: u64) -> Vec<T> {
+    let best = all.len()
+    for i in 0..all.len() {
+        let len = all[i].len()
+        if len >= n && len <= most && (best == all.len() || len <= all[best].len()) { best = i }
+    }
+    all.swap_remove(best) ?? Vec.new<T>()
+}
+
+test "memory that comes back is used again" {
+    provide { Memory.Shelf } {
+        let a = Memory.numbers(100)
+        a[5] = 7.0
+        Memory.keep(move a)
+        // A tensor wants an exact length, a step in between takes what is there.
+        assert Memory.numbers(99)[5] == 0.0
+        let b = Memory.room(50)
+        assert b.len() == 100 && b[5] == 7.0
+        assert Memory.numbers(100)[5] == 0.0
+        Memory.keep(move b)
+        assert Memory.numbers(100)[5] == 7.0
+        assert Memory.wholes(3).len() == 3 && Memory.bytes(4).len() == 4
+    }
+}

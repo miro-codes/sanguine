@@ -46,27 +46,7 @@ const TEXT: u64 = 768
 /// What a sentence means to the model: 768 channels for each of 77 words, in one row.
 /// Blend two of these and you get a picture between two sentences. The last three places are padding.
 pub fn Model.read(m: Model, sentence: str) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
-    let w = m.parts
-    let tokens = m.vocabulary.tokens(sentence)
-    let words = w.layer("text.text_model.embeddings.token_embedding", 49408 * TEXT, 49408)?
-    let places = w.layer("text.text_model.embeddings.position_embedding", WORDS * TEXT, WORDS)?
-    let x = Tensor.zeros(TEXT, 1, 80)
-    for i in 0..WORDS { for c in 0..TEXT {
-        x.data[c * 80 + i] = words.at(tokens[i].to_u64(), c, TEXT) + places.at(i, c, TEXT)
-    } }
-    for l in 0..12 {
-        let name = "text.text_model.encoder.layers.$l"
-        let h = layer_norm(x, w.layer("$name.layer_norm1", TEXT, TEXT)?)
-        let q = linear(h, w.layer("$name.self_attn.q_proj", TEXT * TEXT, TEXT)?, TEXT)
-        let k = linear(h, w.layer("$name.self_attn.k_proj", TEXT * TEXT, TEXT)?, TEXT)
-        let v = linear(h, w.layer("$name.self_attn.v_proj", TEXT * TEXT, TEXT)?, TEXT)
-        let seen = attention(q, k, v, heads: 12, tokens: WORDS, causal: true)
-        add(mut x, linear(seen, w.layer("$name.self_attn.out_proj", TEXT * TEXT, TEXT)?, TEXT))
-        let n = layer_norm(x, w.layer("$name.layer_norm2", TEXT, TEXT)?)
-        let wide = conv(n, w.layer("$name.mlp.fc1", 4 * TEXT * TEXT, 4 * TEXT)?, 4 * TEXT, act: .QuickGelu)
-        add(mut x, linear(wide, w.layer("$name.mlp.fc2", 4 * TEXT * TEXT, TEXT)?, TEXT))
-    }
-    layer_norm(x, w.layer("text.text_model.final_layer_norm", TEXT, TEXT)?)
+    provide { Memory.Shelf } { understand(m.parts, m.vocabulary.tokens(sentence))? }
 }
 
 /// From a meaning to a picture. The seed picks the noise that the picture is hidden in.
@@ -77,10 +57,10 @@ pub fn Model.paint(m: Model, meaning: Tensor, on: Canvas = Canvas {}) -> Picture
     let level = 1.0 / (sigma * sigma + 1.0).sqrt()
     let x = start.clone()
     for i in 0..x.data.len() { x.data[i] = start.data[i] * sigma * level }
-    let found = find_noise(m.parts, x, meaning, 999)?
+    let found = provide { Memory.Shelf } { find_noise(m.parts, x, meaning, 999)? }
     // What is left once the noise is taken away.
     for i in 0..x.data.len() { x.data[i] = start.data[i] * sigma - sigma * found.data[i] }
-    let color = decode(m.parts, x)?
+    let color = provide { Memory.Shelf } { decode(m.parts, x)? }
     let rgb = Vec.with_capacity<u8>(3 * color.h * color.w)
     for y in 0..color.h { for x in 0..color.w { for c in 0..3 {
         rgb.push(std.num.clamp(color.at(c, y, x) * 255.0 + 0.5, 0.0, 255.0).to_u8())
@@ -88,44 +68,106 @@ pub fn Model.paint(m: Model, meaning: Tensor, on: Canvas = Canvas {}) -> Picture
     Picture { width: on.width, height: on.height, rgb }
 }
 
+/// `conv` on an input that nobody needs afterwards. The next layer can have its memory.
+priv fn onward(move x: Tensor, layer: Layer, channels: u64, how: Conv = Conv {}) -> Tensor needs { std.tasks.Tasks, Memory } {
+    let out = conv(x, layer, channels, how)
+    x.done()
+    out
+}
+
+/// `a += b` for a `b` that nobody needs afterwards.
+priv fn join(mut a: Tensor, move b: Tensor) needs { std.tasks.Tasks, Memory } {
+    add(mut a, b)
+    b.done()
+}
+
+/// The text model: twelve times, every word looks at the words before it, then thinks for itself.
+priv fn understand(w: Weights, tokens: Vec<u32>) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
+    let words = w.table("text.text_model.embeddings.token_embedding", 49408, TEXT)?
+    let places = w.table("text.text_model.embeddings.position_embedding", WORDS, TEXT)?
+    let x = Tensor.zeros(TEXT, 1, 80)
+    for i in 0..WORDS { for c in 0..TEXT {
+        x.data[c * 80 + i] = words.at(tokens[i].to_u64(), c) + places.at(i, c)
+    } }
+    for l in 0..12 {
+        let name = "text.text_model.encoder.layers.$l"
+        let h = layer_norm(x, w.layer("$name.layer_norm1", TEXT, TEXT)?)
+        let q = linear(h, w.layer("$name.self_attn.q_proj", TEXT * TEXT, TEXT)?, TEXT)
+        let k = linear(h, w.layer("$name.self_attn.k_proj", TEXT * TEXT, TEXT)?, TEXT)
+        let v = onward(move h, w.layer("$name.self_attn.v_proj", TEXT * TEXT, TEXT)?, TEXT)
+        let seen = attention(q, k, v, heads: 12, tokens: WORDS, causal: true)
+        q.done()
+        k.done()
+        v.done()
+        join(mut x, onward(move seen, w.layer("$name.self_attn.out_proj", TEXT * TEXT, TEXT)?, TEXT))
+        let n = layer_norm(x, w.layer("$name.layer_norm2", TEXT, TEXT)?)
+        let wide = onward(move n, w.layer("$name.mlp.fc1", 4 * TEXT * TEXT, 4 * TEXT)?, 4 * TEXT, act: .QuickGelu)
+        join(mut x, onward(move wide, w.layer("$name.mlp.fc2", 4 * TEXT * TEXT, TEXT)?, TEXT))
+    }
+    layer_norm(x, w.layer("text.text_model.final_layer_norm", TEXT, TEXT)?)
+}
+
 /// Two convolutions with a shortcut around them. `time` shifts every channel in between.
-priv fn residual(w: Weights, name: str, x: Tensor, time: Tensor, oc: u64) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
+priv fn residual(w: Weights, name: str, x: Tensor, time: Tensor, oc: u64) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
     let a = group_norm(x, w.layer("$name.norm1", x.c, x.c)?, act: .Silu)
     let shift = linear(time, w.layer("$name.time_emb_proj", oc * time.c, oc)?, oc)
-    let b = conv(a, w.layer("$name.conv1", oc * x.c * 9, oc)?, oc, window: 3, shift: shift.data)
+    let b = onward(move a, w.layer("$name.conv1", oc * x.c * 9, oc)?, oc, window: 3, shift: shift.data)
     let c = group_norm(b, w.layer("$name.norm2", oc, oc)?, act: .Silu)
+    b.done()
     let last = w.layer("$name.conv2", oc * oc * 9, oc)?
-    if x.c == oc { return conv(c, last, oc, window: 3, plus: x.data) }
+    if x.c == oc { return onward(move c, last, oc, window: 3, plus: x.data) }
     let side = linear(x, w.layer("$name.conv_shortcut", oc * x.c, oc)?, oc)
-    conv(c, last, oc, window: 3, plus: side.data)
+    let out = onward(move c, last, oc, window: 3, plus: side.data)
+    side.done()
+    out
+}
+
+/// The same on the way up, where `h` is reminded of what the way down `saw`.
+priv fn remind(w: Weights, name: str, move h: Tensor, move saw: Tensor, time: Tensor, oc: u64) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
+    let x = concat(h, saw)
+    h.done()
+    saw.done()
+    let out = residual(w, name, x, time, oc)?
+    x.done()
+    out
 }
 
 /// One attention layer: `x` asks, `context` answers.
-priv fn look(w: Weights, name: str, x: Tensor, context: Tensor, tokens: u64) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
+priv fn look(w: Weights, name: str, x: Tensor, context: Tensor, tokens: u64) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
     let c = x.c
     let q = linear(x, w.layer("$name.to_q", c * c, c)?, c)
     let k = linear(context, w.layer("$name.to_k", c * context.c, c)?, c)
     let v = linear(context, w.layer("$name.to_v", c * context.c, c)?, c)
-    linear(attention(q, k, v, heads: 8, tokens: tokens), w.layer("$name.to_out.0", c * c, c)?, c)
+    let seen = attention(q, k, v, heads: 8, tokens: tokens)
+    q.done()
+    k.done()
+    v.done()
+    onward(move seen, w.layer("$name.to_out.0", c * c, c)?, c)
 }
 
 /// Pixels look at each other, then at the words, then each thinks for itself.
-priv fn transformer(w: Weights, name: str, x: Tensor, words: Tensor) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
+priv fn transformer(w: Weights, name: str, move x: Tensor, words: Tensor) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
     let c = x.c
-    let h = linear(group_norm(x, w.layer("$name.norm", c, c)?, eps: 0.000001), w.layer("$name.proj_in", c * c, c)?, c)
+    let h = onward(group_norm(x, w.layer("$name.norm", c, c)?, eps: 0.000001), w.layer("$name.proj_in", c * c, c)?, c)
     let b = "$name.transformer_blocks.0"
     let n1 = layer_norm(h, w.layer("$b.norm1", c, c)?)
-    add(mut h, look(w, "$b.attn1", n1, n1, x.h * x.w)?)
+    join(mut h, look(w, "$b.attn1", n1, n1, x.h * x.w)?)
+    n1.done()
     let n2 = layer_norm(h, w.layer("$b.norm2", c, c)?)
-    add(mut h, look(w, "$b.attn2", n2, words, WORDS)?)
+    join(mut h, look(w, "$b.attn2", n2, words, WORDS)?)
+    n2.done()
     let n3 = layer_norm(h, w.layer("$b.norm3", c, c)?)
-    let wide = gate(linear(n3, w.layer("$b.ff.net.0.proj", 8 * c * c, 8 * c)?, 8 * c))
-    add(mut h, linear(wide, w.layer("$b.ff.net.2", 4 * c * c, c)?, c))
-    conv(h, w.layer("$name.proj_out", c * c, c)?, c, plus: x.data)
+    let wide = onward(move n3, w.layer("$b.ff.net.0.proj", 8 * c * c, 8 * c)?, 8 * c)
+    let half = gate(wide)
+    wide.done()
+    join(mut h, onward(move half, w.layer("$b.ff.net.2", 4 * c * c, c)?, c))
+    let out = onward(move h, w.layer("$name.proj_out", c * c, c)?, c, plus: x.data)
+    x.done()
+    out
 }
 
 /// The step number as 320 waves, passed through two layers.
-priv fn step_signal(w: Weights, step: u64) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
+priv fn step_signal(w: Weights, step: u64) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
     let waves = Tensor.zeros(320, 1, 1)
     for i in 0..160 {
         let angle = step.to_f64() * std.f64.exp(-9.210340371976184 * i.to_f64() / 160.0)
@@ -137,7 +179,7 @@ priv fn step_signal(w: Weights, step: u64) -> Tensor needs { std.tasks.Tasks } f
 }
 
 /// Points out the noise in `x`, guided by the words.
-priv fn find_noise(w: Weights, x: Tensor, words: Tensor, step: u64) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
+priv fn find_noise(w: Weights, x: Tensor, words: Tensor, step: u64) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
     let t = step_signal(w, step)?
     // Down: 320 channels at full size, 640 at half, 1280 at a quarter.
     let s0 = conv(x, w.layer("unet.conv_in", 320 * x.c * 9, 320)?, 320, window: 3)
@@ -147,23 +189,23 @@ priv fn find_noise(w: Weights, x: Tensor, words: Tensor, step: u64) -> Tensor ne
     let s4 = conv(s3, w.layer("unet.down_blocks.1.downsamplers.0.conv", 640 * 640 * 9, 640)?, 640, window: 3, stride: 2)
     let s5 = transformer(w, "unet.down_blocks.2.attentions.0", residual(w, "unet.down_blocks.2.resnets.0", s4, t, 1280)?, words)?
     // Up again, each step reminded of what the way down saw.
-    let h = residual(w, "unet.up_blocks.0.resnets.0", concat(s5, s5), t, 1280)?
-    h = transformer(w, "unet.up_blocks.0.attentions.0", h, words)?
-    h = residual(w, "unet.up_blocks.0.resnets.1", concat(h, s4), t, 1280)?
-    h = transformer(w, "unet.up_blocks.0.attentions.1", h, words)?
-    h = conv(upsample(h), w.layer("unet.up_blocks.0.upsamplers.0.conv", 1280 * 1280 * 9, 1280)?, 1280, window: 3)
-    h = residual(w, "unet.up_blocks.1.resnets.0", concat(h, s3), t, 640)?
-    h = transformer(w, "unet.up_blocks.1.attentions.0", h, words)?
-    h = residual(w, "unet.up_blocks.1.resnets.1", concat(h, s2), t, 640)?
-    h = transformer(w, "unet.up_blocks.1.attentions.1", h, words)?
-    h = conv(upsample(h), w.layer("unet.up_blocks.1.upsamplers.0.conv", 640 * 640 * 9, 640)?, 640, window: 3)
-    h = residual(w, "unet.up_blocks.2.resnets.0", concat(h, s1), t, 320)?
-    h = residual(w, "unet.up_blocks.2.resnets.1", concat(h, s0), t, 320)?
+    let h = remind(w, "unet.up_blocks.0.resnets.0", s5.clone(), move s5, t, 1280)?
+    h = transformer(w, "unet.up_blocks.0.attentions.0", move h, words)?
+    h = remind(w, "unet.up_blocks.0.resnets.1", move h, move s4, t, 1280)?
+    h = transformer(w, "unet.up_blocks.0.attentions.1", move h, words)?
+    h = onward(move h, w.layer("unet.up_blocks.0.upsamplers.0.conv", 1280 * 1280 * 9, 1280)?, 1280, window: 3, zoom: 2)
+    h = remind(w, "unet.up_blocks.1.resnets.0", move h, move s3, t, 640)?
+    h = transformer(w, "unet.up_blocks.1.attentions.0", move h, words)?
+    h = remind(w, "unet.up_blocks.1.resnets.1", move h, move s2, t, 640)?
+    h = transformer(w, "unet.up_blocks.1.attentions.1", move h, words)?
+    h = onward(move h, w.layer("unet.up_blocks.1.upsamplers.0.conv", 640 * 640 * 9, 640)?, 640, window: 3, zoom: 2)
+    h = remind(w, "unet.up_blocks.2.resnets.0", move h, move s1, t, 320)?
+    h = remind(w, "unet.up_blocks.2.resnets.1", move h, move s0, t, 320)?
     conv(group_norm(h, w.layer("unet.conv_norm_out", 320, 320)?, act: .Silu), w.layer("unet.conv_out", 4 * 320 * 9, 4)?, 4, window: 3)
 }
 
 /// Turns the 4 hidden channels into red, green and blue at eight times the size.
-priv fn decode(w: Weights, hidden: Tensor) -> Tensor needs { std.tasks.Tasks } fails { Problem } {
+priv fn decode(w: Weights, hidden: Tensor) -> Tensor needs { std.tasks.Tasks, Memory } fails { Problem } {
     let soft = hidden.clone()
     let i: u64 = 0
     let n = soft.data.len()
@@ -179,12 +221,14 @@ priv fn decode(w: Weights, hidden: Tensor) -> Tensor needs { std.tasks.Tasks } f
         for _ in 0..blocks {
             let name = "vae.decoder.layers.$at.conv"
             let a = conv(h, w.layer("$name.0", 64 * 64 * 9, 64)?, 64, window: 3, act: .Relu)
-            let b = conv(a, w.layer("$name.2", 64 * 64 * 9, 64)?, 64, window: 3, act: .Relu)
-            h = conv(b, w.layer("$name.4", 64 * 64 * 9, 64)?, 64, window: 3, plus: h.data, act: .Relu)
+            let b = onward(move a, w.layer("$name.2", 64 * 64 * 9, 64)?, 64, window: 3, act: .Relu)
+            let c = onward(move b, w.layer("$name.4", 64 * 64 * 9, 64)?, 64, window: 3, plus: h.data, act: .Relu)
+            h.done()
+            h = move c
             at += 1
         }
         if stage < 3 {
-            h = conv(upsample(h), w.layer("vae.decoder.layers.${at + 1}", 64 * 64 * 9, 64)?, 64, window: 3)
+            h = onward(move h, w.layer("vae.decoder.layers.${at + 1}", 64 * 64 * 9, 64)?, 64, window: 3, zoom: 2)
             at += 2
         }
     }

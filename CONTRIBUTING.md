@@ -11,7 +11,8 @@ Everything else can change. For code in `src/` this means:
 
 - Only `+ - * /`, square roots, comparisons and bit patterns on the numbers of a picture. No fused multiply-add, and no
   functions from the system. [math.blood](src/math.blood) has the ones we need.
-- Every sum has one fixed order, whatever the number of threads and however the work is cut up.
+- Every sum of fractions has one fixed order, whatever the number of threads and however the work is cut up. Sums of whole
+  numbers are free to run in any order, as long as they cannot overflow.
 - A new operation comes with its plainest possible version in [engine_tests.blood](src/engine_tests.blood), and matches
   it bit by bit.
 
@@ -21,14 +22,14 @@ it needs a very good reason. [How it works](docs/how-it-works.md) explains the b
 ## Try it
 
 You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), exactly this version, and Clang 16 or
-newer.
+newer, on Linux with LLD.
 
 ```bash
 blood check                                     # does it make sense?
 blood lint                                      # is it tidy?
 blood test                                      # quick tests while you work
 blood test --release                            # all tests, including a real picture
-blood build app.main -o sanguine                # the program
+blood build app.main --lto thin -o sanguine     # the program
 ./sanguine --check gallery                      # does every picture still come out the same?
 blood run examples.speed.main --release         # did it get faster?
 ```

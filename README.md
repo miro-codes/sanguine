@@ -13,7 +13,7 @@
 
 Sanguine is a small framework for making pictures from text, written from scratch in
 [Blood](https://blood-lang.org). There is no PyTorch underneath, no CUDA and no maths library. Every step from
-your words to the finished picture is in 1,700 lines of Blood that you can read in an evening.
+your words to the finished picture is in 2,500 lines of Blood that you can read in an evening.
 
 And it is exact. **The same line gives the same picture, down to the last bit**, on every computer it runs on.
 
@@ -36,7 +36,7 @@ And it is exact. **The same line gives the same picture, down to the last bit**,
 
 ### 1. Install it
 
-**Linux, or a Mac with an Apple chip.** Open a terminal, paste this line and press Enter:
+**Linux or Mac.** Open a terminal, paste this line and press Enter:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/miro-helmke/sanguine/main/install.sh | sh
@@ -61,15 +61,15 @@ The picture lands in the folder you are in. Or type just `sanguine`: it asks wha
 it to you, and asks again.
 
 **The first start takes a few minutes.** Sanguine then fetches its picture model from Hugging Face (1.77 GB) and
-shrinks it to 452 MB. This happens once. From then on it needs no internet, and nothing you type leaves your computer.
+shrinks it to 454 MB. This happens once. From then on it needs no internet, and nothing you type leaves your computer.
 
 <details>
 <summary><b>What does my computer need?</b></summary>
 
-- 64-bit Linux (Intel, AMD or ARM), macOS 15 or newer on an Apple chip, or Windows 10 or 11 (Intel or AMD)
+- 64-bit Linux (Intel, AMD or ARM), macOS 15 or newer (Apple or Intel), or Windows 10 or 11 (Intel or AMD)
 - 2.3 GB of free disk space for the first start, half a gigabyte afterwards
 - 1 GB of free memory
-- No graphics card. A 512x512 picture takes about 7 seconds on four cores of an AMD server processor.
+- No graphics card
 
 </details>
 
@@ -114,7 +114,7 @@ After every picture, Sanguine prints two things:
 ```
 a-red-fox-in-the-snow-7.png  (7.7 s)
   recipe       sanguine1 seed=7 512x512 a red fox in the snow
-  fingerprint  fde12099cf7ee8ae
+  fingerprint  8231195a601da4b5
 ```
 
 The **recipe** is the whole picture in one line of text. Send it to a friend, and they get your picture. Not a similar
@@ -138,9 +138,9 @@ gallery/a-red-fox-in-the-snow-7.png  same, to the last bit
 
 That is unusual. Computers round the result of every calculation, and image generators do billions of them, spread
 over many cores in whatever order is fastest. So the same seed usually gives a slightly different picture on another
-graphics card. Sanguine does every sum in one fixed order instead. The
-[tests](https://github.com/miro-helmke/sanguine/actions/workflows/ci.yml) redraw the gallery on six kinds of
-computers for every change, and a single wrong pixel stops them.
+graphics card. Sanguine calculates with whole numbers wherever it matters, and those do not round. The
+[tests](https://github.com/miro-helmke/sanguine/actions/workflows/ci.yml) redraw the gallery on Linux, macOS and Windows,
+on Intel, AMD, ARM and Apple processors, for every change. A single wrong pixel stops them.
 
 ## Use it in your own program
 
@@ -202,14 +202,16 @@ stay exact.
 
 ## Build it yourself
 
-You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and Clang 16 or newer.
+You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and Clang 16 or newer, on Linux with LLD.
 
 ```bash
 git clone https://github.com/miro-helmke/sanguine
 cd sanguine
-blood build app.main -o sanguine
+blood build app.main --lto thin -o sanguine
 blood test --release
 ```
+
+With `BLOOD_CPU=native` in front of `blood build`, you get the fastest version for your own processor.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) has the one rule that everything here follows, and what to run before a pull
 request.

@@ -1,5 +1,16 @@
 namespace sanguine
 
+/// Memory full of nonsense. A layer that forgets to write one of its numbers fails the tests.
+priv layer Memory.Junk: Memory {
+    fn numbers(n: u64) -> Vec<f32> { Vec.filled<f32>(n, 98765.4) }
+    fn room(n: u64) -> Vec<f32> { Vec.filled<f32>(n + 7, 98765.4) }
+    fn wholes(n: u64) -> Vec<i32> { Vec.filled<i32>(n + 7, 1234567) }
+    fn bytes(n: u64) -> Vec<u8> { Vec.filled<u8>(n + 7, 77) }
+    fn keep(move used: Vec<f32>) { let _ = move used }
+    fn keep_wholes(move used: Vec<i32>) { let _ = move used }
+    fn keep_bytes(move used: Vec<u8>) { let _ = move used }
+}
+
 // Each layer is defined by the plainest loop there is. The fast version has to match it bit for bit,
 // not just closely: that is the promise the whole program rests on.
 
@@ -58,7 +69,7 @@ priv fn spec_conv(x: Tensor, weight: [f32], bias: [f32], shift: [f32], skip: [f3
 }
 
 test "convolution equals its definition to the last bit" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, Memory.Junk } {
         let bad: u64 = 0
         let shapes: [(u64, u64, u64); 4] = [(35, 32, 13), (5, 20, 7), (40, 6, 1), (3, 48, 64)]
         let windows: [(u64, u64); 3] = [(3, 1), (1, 1), (3, 2)]
@@ -82,27 +93,79 @@ test "convolution equals its definition to the last bit" {
     }
 }
 
-test "weights of one byte give the same numbers as the same weights written out" {
-    provide { std.tasks.PoolTasks } {
+/// How a layer looks at its input.
+@derive(Copy)
+priv struct Look { size: u64, stride: u64, zoom: u64 }
+
+/// What the output at row `y`, column `i` sees of channel `c` through the window at (`ky`, `kx`).
+priv fn seen(x: Tensor, how: Look, c: u64, y: u64, i: u64, ky: u64, kx: u64) -> f32 {
+    let (yy, xx, pad) = (y * how.stride + ky, i * how.stride + kx, how.size / 2)
+    if yy < pad || (yy - pad) / how.zoom >= x.h || xx < pad || (xx - pad) / how.zoom >= x.w { return 0.0 }
+    x.at(c, (yy - pad) / how.zoom, (xx - pad) / how.zoom)
+}
+
+/// A layer with weights in bytes, run after run. For each run, the inputs of sixteen neighbouring
+/// outputs are measured with one ruler, whose ends are the smallest and the largest of them.
+priv fn spec_bytes(x: Tensor, small: [u8], notes: [u8], bias: [f32], oc: u64, how: Look) -> Tensor {
+    let out = Tensor.zeros(oc, x.h * how.zoom / how.stride, x.w * how.zoom / how.stride)
+    for o in 0..oc { for y in 0..out.h { for i in 0..out.w { out.data[(y * oc + o) * out.w + i] = bias[o] } } }
+    let cut = Cut { channels: x.c, size: how.size }
+    for part in 0..cut.parts() { for ky in 0..how.size { for y in 0..out.h {
+        let yy = y * how.stride + ky
+        if yy < how.size / 2 || (yy - how.size / 2) / how.zoom >= x.h { continue }
+        let first = part * cut.most()
+        let channels = first..first + cut.width(part)
+        for block in 0..(out.w + 15) / 16 {
+            let columns = block * 16..block * 16 + 16
+            let (low, top): (f32, f32) = (0.0, 0.0)
+            for c in channels { for i in columns { for kx in 0..how.size {
+                let v = seen(x, how, c, y, i, ky, kx)
+                if v < low { low = v }
+                if v > top { top = v }
+            } } }
+            let up = 254.0 / (top - low)
+            let zero = std.f32.round_ties_even((0.0 - low) * up)
+            let step = (top - low) / 254.0
+            for i in block * 16..std.num.min(block * 16 + 16, out.w) {
+                let sums = Vec.filled<i32>(oc, 0)
+                for c in channels { for kx in 0..how.size {
+                    let mark = std.f64.round_ties_even((seen(x, how, c, y, i, ky, kx) * up).to_f64() + zero.to_f64())
+                    let input = mark.to_i32() - zero.to_i32()
+                    let group = kx * cut.groups(part) + (c - first) / 4
+                    for o in 0..oc {
+                        let at = cut.at(o / 16, part, ky) + (group * 16 + o % 16) * 4 + (c - first) % 4
+                        sums[o] += small[at].to_i8().to_i32() * input
+                    }
+                } }
+                for o in 0..oc {
+                    let factor = number(notes, cut.note(o / 16, part, ky) / 4 + o % 16)
+                    out.data[(y * oc + o) * out.w + i] += sums[o].to_f32() * (factor * step)
+                }
+            }
+        }
+    } } }
+    out
+}
+
+test "every way to multiply bytes equals the definition to the last bit" {
+    provide { std.tasks.PoolTasks, Memory.Junk } {
         let bad: u64 = 0
-        let shapes: [(u64, u64, u64, u64, u64); 4] = [(35, 6, 32, 13, 3), (300, 1, 80, 200, 1), (5, 4, 150, 7, 3), (600, 2, 6, 5, 1)]
-        for (c, h, w, oc, size) in shapes {
+        let shapes: [(u64, u64, u64, u64, u64, u64, u64); 9] = [
+            (35, 6, 32, 13, 3, 1, 1), (300, 1, 80, 200, 1, 1, 1), (5, 4, 150, 7, 3, 1, 1), (601, 2, 6, 5, 1, 1, 1),
+            (100, 8, 32, 12, 3, 2, 1), (64, 20, 48, 64, 3, 1, 1), (3, 5, 8, 400, 1, 1, 1), (128, 5, 7, 80, 3, 1, 2),
+            (40, 9, 24, 48, 3, 1, 2),
+        ]
+        for (c, h, w, oc, size, stride, zoom) in shapes {
             let x = picture(c, h, w, 88675123)
-            let k = c * size * size
-            let runs = (k + KC - 1) / KC
-            let factors = numbers(oc * runs, 362436069)
-            let raw = numbers(oc * k, 2463534242)
-            let small = Vec.with_capacity<u8>(oc * k)
-            let full = Vec.with_capacity<f32>(oc * k)
-            for o in 0..oc { for i in 0..k {
-                let q = (raw[o * k + i] * 127.0).to_i8()
-                small.push(q.to_u8())
-                full.push(q.to_f32() * factors[o * runs + i / KC])
-            } }
+            let weight = numbers(oc * c * size * size, 2463534242)
             let bias = numbers(oc, 521288629)
-            let (fb, bb) = (as_bytes(factors), as_bytes(bias))
-            let fast = conv(x, Layer { weight: small, scale: fb, bias: bb }, oc, window: size)
-            bad += differing(fast, spec_conv(x, full, bias, NONE, NONE, oc, size, 1))
+            let (wb, bb) = (as_bytes(weight), as_bytes(bias))
+            let (small, notes) = squeeze(wb, oc, size)
+            let slow = spec_bytes(x, small, notes, bias, oc, Look { size, stride, zoom })
+            for dot in [Dot.Pairs, Dot.Small, Dot.Signed, Dot.Wide] {
+                let layer = Layer { weight: small, scale: notes, bias: bb, dot }
+                bad += differing(conv(x, layer, oc, window: size, stride: stride, zoom: zoom), slow)
+            }
         }
         assert bad == 0
     }
@@ -140,7 +203,7 @@ priv fn spec_attention(q: Tensor, k: Tensor, v: Tensor, heads: u64, tokens: u64,
 }
 
 test "attention equals its definition to the last bit" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, Memory.Junk } {
         // Within a picture, narrow and wide, more tokens than one kernel block.
         let q = picture(16, 20, 32, 88675123)
         let (k, v) = (picture(16, 20, 32, 521288629), picture(16, 20, 32, 362436069))
@@ -164,7 +227,7 @@ test "attention equals its definition to the last bit" {
 }
 
 test "normalisation gives mean 0 and spread 1" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, Memory.Junk } {
         let x = picture(64, 6, 20, 88675123)
         let ones = Vec.filled<f32>(64, 1.0)
         let zeros = Vec.filled<f32>(64, 0.0)
@@ -196,7 +259,7 @@ test "normalisation gives mean 0 and spread 1" {
 }
 
 test "upsampling, stacking, gating and adding put numbers where they belong" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, Memory.Junk } {
         let (a, b) = (picture(6, 4, 10, 88675123), picture(3, 4, 10, 521288629))
         let up = upsample(a)
         let both = concat(a, b)

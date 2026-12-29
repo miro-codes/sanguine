@@ -37,23 +37,26 @@ four layers into red, green and blue.
 
 ## Why the picture is always the same
 
-A computer rounds after every calculation. That is why the order matters: `(a + b) + c` is often not quite the same as
-`a + (b + c)`. A picture takes hundreds of billions of these steps, and fast software spreads them over many cores and
-adds things up in whatever order suits the processor. PyTorch, for example, [does not promise the same result on two
-platforms, even with the same seed](https://pytorch.org/docs/stable/notes/randomness.html).
+A computer rounds after every calculation with fractions. That is why the order matters: `(a + b) + c` is often not
+quite the same as `a + (b + c)`. A picture takes hundreds of billions of these steps, and fast software spreads them over
+many cores and adds things up in whatever order suits the processor. PyTorch, for example, [does not promise the same
+result on two platforms, even with the same seed](https://pytorch.org/docs/stable/notes/randomness.html).
 
-Sanguine follows five rules:
+Sanguine follows six rules:
 
-1. **Only calculations with one right answer.** The standard for floating-point numbers, IEEE 754, fixes the result of
-   `+ - * /` and the square root to the last bit. Nothing else is used on the numbers of a picture.
-2. **No shortcuts in between.** Many processors can multiply and add in one go and round only once. That gives another
-   result than rounding twice, so Sanguine never does it.
-3. **Its own functions.** e<sup>x</sup> and the like are computed differently by every system library.
-   [math.blood](../src/math.blood) builds them from rule 1.
-4. **One fixed order for every sum.** Each function has a definition: the plainest loop there is. The fast version may
-   work on many sums at once, but inside each sum it keeps to the order of the definition. So it does not matter how many
-   threads there are, or how the work is cut up.
-5. **One fixed compiler.** The noise and one other small step use `sin`, `cos`, `ln` and `exp` from Blood's standard
+1. **Whole numbers for the heavy work.** More than nine tenths of a picture is multiplying and adding up. Sanguine does
+   that with whole numbers, and whole numbers do not round. Every processor may add them up in the order it is fastest
+   at, and the sum is still the same.
+2. **Fractions only where there is one right answer.** The standard for floating-point numbers, IEEE 754, fixes the
+   result of `+ - * /` and the square root to the last bit. Nothing else is used on the numbers of a picture.
+3. **No shortcuts in between.** Many processors can multiply and add fractions in one go and round only once. That gives
+   another result than rounding twice, so Sanguine never does it.
+4. **Its own functions.** e<sup>x</sup> and the like are computed differently by every system library.
+   [math.blood](../src/math.blood) builds them from rule 2.
+5. **One fixed order for every sum of fractions.** Each function has a definition: the plainest loop there is. The fast
+   version may work on many sums at once, but inside each sum it keeps to the order of the definition. So it does not
+   matter how many threads there are, or how the work is cut up.
+6. **One fixed compiler.** The noise and one other small step use `sin`, `cos`, `ln` and `exp` from Blood's standard
    library, which is written in Blood as well. A new version could compute them differently, so Sanguine is built with
    Blood 0.0.26 only, until the tests say that a newer one agrees.
 
@@ -66,26 +69,41 @@ number goes up. An old line never quietly turns into something new.
 
 ## How it got fast
 
-Nearly all the time goes into one operation: multiply a table of weights with a table of inputs.
-[kernel.blood](../src/kernel.blood) does that for 6 rows and 16 columns at a time, which is as much as fits into the
-fastest memory of the processor, its registers. Around it there are three ideas:
+Nearly all the time goes into one operation: multiply inputs with weights and add them up. A picture of 512x512 pixels
+takes 262 billion of these products. This is how [dot.blood](../src/dot.blood) and [conv.blood](../src/conv.blood) get
+through them:
 
-- **Work in small bites.** Everything is cut into blocks of 288 inputs, so that the numbers in use stay in the first-level
-  cache.
-- **Bring the inputs to the weights.** The weights are read right where they lie in the model file, which is mapped into
-  memory and never copied. Only the inputs are lined up to match.
-- **Give each thread whole rows.** Threads never write to the same place, so they never wait for each other. That is why a
-  tensor's rows come before its channels ([tensor.blood](../src/tensor.blood)).
+- **Bytes instead of fractions.** Weights and inputs are rounded to one byte each. A single instruction multiplies many
+  pairs of bytes, and a byte has a quarter of the weight on its way from memory.
+- **The best instruction of each processor.** There are several versions of the program, and the installer picks the
+  right one. They give the same pictures.
+- **Small blocks.** Sixteen outputs for sixteen neighbouring pixels are computed together, over up to 288 weights at a
+  time. That way the numbers in use fit into the processor's own memory.
+- **Nothing is sorted twice.** The weights lie in the model file in the very order in which the loops need them. The file
+  is mapped into memory and never copied.
+- **Enough work for everybody.** Layers are cut into many more pieces than there are threads, so nobody waits long for
+  the last one. Memory that one layer is done with goes straight to the next.
 
-A 512x512 picture takes about 7 seconds on four cores of an AMD EPYC server at 2 GHz, and needs about 670 MB of memory,
-two thirds of which are the model. `blood run examples.speed.main --release` measures the kernel on your computer.
+| Version | Pairs of bytes per instruction | Processors |
+|---|---|---|
+| `linux-x86_64-avx512`, `windows-x86_64-avx512` | 64 | AMD since Zen 4, Intel Core of the 11th generation, Intel Xeon since 2019 |
+| `macos-arm64`, `linux-arm64` | 16 | every Apple chip, ARM servers, Raspberry Pi 5 |
+| `linux-x86_64`, `windows-x86_64`, `macos-x86_64` | 16 | Intel and AMD since about 2013 |
+| the ones with `compatible` | 8 | older ones |
+
+Small layers and attention still work with fractions, six rows and sixteen columns at a time
+([kernel.blood](../src/kernel.blood)). `blood run examples.speed.main --release` measures the layers on your computer,
+and `sanguine --speed` a whole picture.
 
 ## How the model got small
 
-The published model stores every weight in 32 bits. Sanguine rounds the large tables to 8 bits per weight when it starts
-for the first time ([shrink.blood](../src/shrink.blood)): each run of 288 weights is divided by a factor of its own, so
-that the largest one just fits. The small layers, where every bit counts, stay as they are. 1.77 GB become 452 MB.
+The published model stores every weight in 32 bits. When Sanguine starts for the first time, it rounds the large layers
+to 8 bits per weight ([cut.blood](../src/cut.blood)). Every short run of weights is divided by a factor of its own, so
+that the largest one just fits. The small layers, where every bit counts, stay as they are. 1.77 GB become 454 MB.
+
+The inputs of these layers become bytes while a picture is drawn. For every sixteen pixels, the smallest and the largest
+number mark the ends of a ruler with 255 marks, and all the others move to the nearest mark.
 
 This changes fine details. For the same seed, Sanguine draws the same scene as the original software, but not exactly the
-same pixels. Between two computers that run Sanguine there is no difference at all: the shrinking follows the same five
-rules, and the program compares the checksum of the result.
+same pixels. Between two computers that run Sanguine there is no difference at all: the rounding follows the same rules
+as everything else, and the program compares the checksum of the shrunken model.

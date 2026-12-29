@@ -13,20 +13,28 @@ pub struct Tensor {
 
 /// One layer's weights, borrowed from the model file.
 ///
-/// `weight` holds little-endian `f32`. If `scale` is not empty, it holds one signed byte per weight
-/// instead, and every run of 288 weights in a row shares one factor: weight = byte * factor.
-/// An empty `bias` means the layer has none.
+/// `weight` holds little-endian `f32`, and `scale` is empty. Or both hold what `squeeze` makes of them,
+/// which is four times smaller and faster. An empty `bias` means the layer has none. `dot` says how to
+/// multiply bytes, and `fastest()` knows the best way for this processor.
 @derive(Copy)
 pub struct Layer {
     pub weight: [u8]
     pub scale: [u8]
     pub bias: [u8]
+    pub dot: Dot = .Pairs
 }
 
 /// A tensor full of zeros.
 pub fn Tensor.zeros(c: u64, h: u64, w: u64) -> Tensor {
     Tensor { c, h, w, data: Vec.filled<f32>(c * h * w, 0.0) }
 }
+
+/// A tensor whose numbers still have to be written, all of them.
+fn Tensor.unset(c: u64, h: u64, w: u64) -> Tensor needs { Memory } { Tensor { c, h, w, data: Memory.numbers(c * h * w) } }
+
+/// Gives the memory of a tensor back that nobody needs any more, so that the next one can have it.
+/// You may leave this out. Then the system takes it back, which costs a little more time.
+pub fn Tensor.done(move t: Tensor) needs { Memory } { Memory.keep(move t.data) }
 
 /// The number of one channel at one pixel.
 pub fn Tensor.at(t: Tensor, c: u64, y: u64, x: u64) -> f32 { t.data[(y * t.c + c) * t.w + x] }
@@ -118,8 +126,8 @@ pub fn blend(a: Tensor, b: Tensor, t: f32) -> Tensor {
 }
 
 /// Twice as wide and high, each number repeated four times.
-pub fn upsample(x: Tensor) -> Tensor needs { std.tasks.Tasks } {
-    let out = Tensor.zeros(x.c, x.h * 2, x.w * 2)
+pub fn upsample(x: Tensor) -> Tensor needs { std.tasks.Tasks, Memory } {
+    let out = Tensor.unset(x.c, x.h * 2, x.w * 2)
     let xs = x.data.view_of()
     let (c, w) = (x.c, x.w)
     std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), c * w * 2) { y, mut part =>
@@ -133,8 +141,8 @@ pub fn upsample(x: Tensor) -> Tensor needs { std.tasks.Tasks } {
 }
 
 /// Two tensors stacked: first the channels of `a`, then those of `b`.
-pub fn concat(a: Tensor, b: Tensor) -> Tensor needs { std.tasks.Tasks } {
-    let out = Tensor.zeros(a.c + b.c, a.h, a.w)
+pub fn concat(a: Tensor, b: Tensor) -> Tensor needs { std.tasks.Tasks, Memory } {
+    let out = Tensor.unset(a.c + b.c, a.h, a.w)
     let (ra, rb) = (a.c * a.w, b.c * b.w)
     let (xa, xb) = (a.data.view_of(), b.data.view_of())
     std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), ra + rb) { y, mut part =>
