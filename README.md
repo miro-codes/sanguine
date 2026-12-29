@@ -15,7 +15,7 @@
   <a href="#how-fast-it-is">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
-      <img src="assets/speed-light.svg" width="100%" alt="Seconds for one picture: 0.6 on an AMD EPYC 9V45, 1.0 on an Intel Xeon 8573C, 1.2 on an Apple M1, 2.3 on an AMD EPYC 7763">
+      <img src="assets/speed-light.svg" width="100%" alt="Seconds for one picture: 0.6 on an AMD EPYC 9V45, 1.1 on an Intel Xeon 8573C, 1.2 on an Apple M1, 2.3 on an AMD EPYC 7763">
     </picture>
   </a>
 </p>
@@ -58,9 +58,9 @@ And it is exact. **The same line gives the same picture, down to the last bit**,
 | Processor | | Cores | System | Sanguine | PyTorch |
 |---|---|---|---|--:|--:|
 | AMD EPYC 9V45 | Zen 5, as in Ryzen 9000 | 2 | Linux | **0.6 s** | 0.8 s |
-| Intel Xeon 6975P-C | Granite Rapids | 2 | Linux | **0.8 s** | 0.7 s |
+| Intel Xeon 6975P-C | Granite Rapids | 2 | Linux | **0.9 s** | 0.7 s |
 | AMD EPYC 9V74 | Zen 4, as in Ryzen 7000 | 2 | Linux | **0.9 s** | 1.7 s |
-| Intel Xeon 8573C | Emerald Rapids | 2 | Linux | **1.0 s** | 2.2 s |
+| Intel Xeon 8573C | Emerald Rapids | 2 | Linux | **1.1 s** | 2.2 s |
 | Arm Neoverse-V3 | cloud server | 4 | Linux | **1.1 s** | 1.0 s |
 | Apple M1 | Macs from 2020 | 3 | macOS | **1.2 s** | 3.7 s |
 | Arm Neoverse-N2 | cloud server | 4 | Linux | **1.3 s** | 1.1 s |

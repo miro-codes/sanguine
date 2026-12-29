@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 128" width="860" height="128" role="img" aria-label="Seconds for one picture of 512 x 512 pixels: 0.6 on AMD EPYC 9V45, 1.0 on Intel Xeon 8573C, 1.2 on Apple M1, 2.3 on AMD EPYC 7763" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 128" width="860" height="128" role="img" aria-label="Seconds for one picture of 512 x 512 pixels: 0.6 on AMD EPYC 9V45, 1.1 on Intel Xeon 8573C, 1.2 on Apple M1, 2.3 on AMD EPYC 7763" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
 <text x="107.5" y="44" font-size="44" font-weight="700" fill="#EC6A55" text-anchor="middle">0.6 s</text>
 <text x="107.5" y="76" font-size="15" font-weight="600" fill="#F6EBDA" text-anchor="middle">AMD EPYC 9V45</text>
 <text x="107.5" y="97" font-size="13" font-weight="400" fill="#A89C94" text-anchor="middle">Zen 5, as in Ryzen 9000</text>
 <text x="107.5" y="116" font-size="13" font-weight="400" fill="#A89C94" text-anchor="middle">2 cores, Linux</text>
-<text x="322.5" y="44" font-size="44" font-weight="700" fill="#EC6A55" text-anchor="middle">1.0 s</text>
+<text x="322.5" y="44" font-size="44" font-weight="700" fill="#EC6A55" text-anchor="middle">1.1 s</text>
 <text x="322.5" y="76" font-size="15" font-weight="600" fill="#F6EBDA" text-anchor="middle">Intel Xeon 8573C</text>
 <text x="322.5" y="97" font-size="13" font-weight="400" fill="#A89C94" text-anchor="middle">Emerald Rapids</text>
 <text x="322.5" y="116" font-size="13" font-weight="400" fill="#A89C94" text-anchor="middle">2 cores, Linux</text>
