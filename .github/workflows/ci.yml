@@ -98,7 +98,7 @@ jobs:
         with:
           name: sanguine-${{ matrix.name }}
       - name: Unpack
-        run: if [ "$RUNNER_OS" = Windows ]; then unzip -q sanguine-*.zip; else tar -xzf sanguine-*.tar.gz; fi
+        run: if [ "$RUNNER_OS" = Windows ]; then /c/Windows/System32/tar.exe -xf sanguine-*.zip; else tar -xzf sanguine-*.tar.gz; fi
       - uses: actions/cache@v6
         with:
           path: model
