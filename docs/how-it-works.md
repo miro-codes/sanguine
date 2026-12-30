@@ -66,7 +66,7 @@ Sanguine follows six rules:
    Blood 0.0.26 only, until the tests say that a newer one agrees.
 
 [engine_tests.blood](../src/engine_tests.blood) compares every fast function with its plain loop, bit by bit. On top of
-that, the [tests on GitHub](https://github.com/miro-helmke/sanguine/actions/workflows/ci.yml) redraw the pictures in
+that, the [tests on GitHub](https://github.com/miro-codes/sanguine/actions/workflows/ci.yml) redraw the pictures in
 [gallery](../gallery) on every kind of computer that Sanguine supports.
 
 The first word of a recipe, `sanguine1`, names the version of all this. If a line ever has to give another picture, the

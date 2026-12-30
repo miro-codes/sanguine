@@ -11,7 +11,7 @@
 Add Sanguine to a [Blood](https://blood-lang.org) project with
 
 ```bash
-blood pkg add github:miro-helmke/sanguine@v0.2.0 --caps Scheduler
+blood pkg add github:miro-codes/sanguine@v0.2.0 --caps Scheduler
 ```
 
 and pin Blood itself to version 0.0.26 (`toolchain: "0.0.26"` in your `workspace.blood`). Another version may round
@@ -170,7 +170,7 @@ out like a safetensors file, but the bytes of the large layers have an order of 
 
 ## JavaScript and WebAssembly
 
-Every [release](https://github.com/miro-helmke/sanguine/releases/latest) has a `sanguine-wasm.tar.gz` with
+Every [release](https://github.com/miro-codes/sanguine/releases/latest) has a `sanguine-wasm.tar.gz` with
 `sanguine.wasm` (640 KB) and [sanguine.mjs](../web/sanguine.mjs):
 
 ```js

@@ -1,6 +1,6 @@
 # Installs Sanguine on Windows 10 and 11. Paste this line into PowerShell:
 #
-#   irm https://raw.githubusercontent.com/miro-helmke/sanguine/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/miro-codes/sanguine/main/install.ps1 | iex
 #
 # It fetches the program from the releases on GitHub, compares its checksum, puts it into
 # %LOCALAPPDATA%\Programs\Sanguine and adds that folder to your PATH, so that the name is enough
@@ -14,7 +14,7 @@
     $ProgressPreference = 'SilentlyContinue'  # The progress bar makes old PowerShells very slow.
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
 
-    $releases = 'https://github.com/miro-helmke/sanguine/releases'
+    $releases = 'https://github.com/miro-codes/sanguine/releases'
     $from = if ($env:SANGUINE_VERSION) { "$releases/download/$env:SANGUINE_VERSION" } else { "$releases/latest/download" }
     $dir = if ($env:SANGUINE_DIR) { $env:SANGUINE_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\Sanguine' }
     # 40 stands for AVX2, which processors from before about 2013 do not have. 41 stands for AVX-512. The first

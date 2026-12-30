@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs Sanguine on Linux and macOS:
 #
-#   curl -fsSL https://raw.githubusercontent.com/miro-helmke/sanguine/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/miro-codes/sanguine/main/install.sh | sh
 #
 # It fetches the program from the releases on GitHub, compares its checksum, and puts it into
 # ~/.local/bin. Nothing needs administrator rights, and nothing else on your computer changes.
@@ -10,7 +10,7 @@
 # SANGUINE_VERSION  which version to take, such as v0.1.0 (otherwise the newest)
 set -eu
 
-releases=https://github.com/miro-helmke/sanguine/releases
+releases=https://github.com/miro-codes/sanguine/releases
 dir=${SANGUINE_DIR:-$HOME/.local/bin}
 
 stop() {
@@ -72,7 +72,7 @@ mkdir -p "$dir"
 cp sanguine "$dir/.sanguine-new"
 if ! "$dir/.sanguine-new" --version >/dev/null 2>&1; then
     rm -f "$dir/.sanguine-new"
-    stop "the program does not run on this computer. Please tell us at https://github.com/miro-helmke/sanguine/issues"
+    stop "the program does not run on this computer. Please tell us at https://github.com/miro-codes/sanguine/issues"
 fi
 mv -f "$dir/.sanguine-new" "$dir/sanguine"
 echo "Installed $dir/sanguine"

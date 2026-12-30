@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/miro-helmke/sanguine/actions/workflows/ci.yml"><img src="https://github.com/miro-helmke/sanguine/actions/workflows/ci.yml/badge.svg?branch=main" alt="Tests"></a>
-  <a href="https://github.com/miro-helmke/sanguine/releases/latest"><img src="https://img.shields.io/github/v/release/miro-helmke/sanguine?color=C8412E&label=release" alt="Latest release"></a>
+  <a href="https://github.com/miro-codes/sanguine/actions/workflows/ci.yml"><img src="https://github.com/miro-codes/sanguine/actions/workflows/ci.yml/badge.svg?branch=main" alt="Tests"></a>
+  <a href="https://github.com/miro-codes/sanguine/releases/latest"><img src="https://img.shields.io/github/v/release/miro-codes/sanguine?color=C8412E&label=release" alt="Latest release"></a>
   <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/Blood-0.0.26-8E2519" alt="Written in Blood 0.0.26"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2B1A16" alt="MIT license"></a>
 </p>
@@ -81,14 +81,14 @@ And it is exact. **The same line gives the same picture, down to the last bit**,
 picture with the same model on the same computer. It got to try 32 and 16 bits per number, and its best time counts. On
 three processors that are made for these 16 bits, PyTorch is slightly faster. On the other six, Sanguine takes between a
 third and three quarters of the time. You can check all of it: [the script](compare/pytorch.py),
-[the runs](https://github.com/miro-helmke/sanguine/actions/workflows/compare.yml).
+[the runs](https://github.com/miro-codes/sanguine/actions/workflows/compare.yml).
 
 **With a drawing**, it takes longer: 2.1 s for 512x512 on a Ryzen 7 5700X that lends it only 4 of its 16 threads, and 0.75 s
 for the quick picture while you paint. **[How smoothly it runs](docs/performance.md)** is an honest assessment, also of
 Blood, the language it is written in.
 
 **How fast is yours?** `sanguine --speed` draws the picture three times and prints your processor and the time.
-[Send it in](https://github.com/miro-helmke/sanguine/issues/new?template=speed.yml), and it gets a row.
+[Send it in](https://github.com/miro-codes/sanguine/issues/new?template=speed.yml), and it gets a row.
 
 ## Get started
 
@@ -97,17 +97,17 @@ Blood, the language it is written in.
 **Linux or Mac.** Open a terminal, paste this line and press Enter:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/miro-helmke/sanguine/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/miro-codes/sanguine/main/install.sh | sh
 ```
 
 **Windows 10 or 11.** Open PowerShell, paste this line and press Enter:
 
 ```powershell
-irm https://raw.githubusercontent.com/miro-helmke/sanguine/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/miro-codes/sanguine/main/install.ps1 | iex
 ```
 
 You would rather not paste lines into a terminal? Take the file for your computer from the
-[releases](https://github.com/miro-helmke/sanguine/releases/latest), unpack it and start `sanguine`. macOS and Windows
+[releases](https://github.com/miro-codes/sanguine/releases/latest), unpack it and start `sanguine`. macOS and Windows
 then warn you, because they do not know the program yet. With the lines above, they do not.
 
 ### 2. Draw something
@@ -236,7 +236,7 @@ gallery/a-red-fox-in-the-snow-7.png  same, to the last bit
 That is unusual. Computers round the result of every calculation, and image generators do billions of them, spread
 over many cores in whatever order is fastest. So the same seed usually gives a slightly different picture on another
 graphics card. Sanguine calculates with whole numbers wherever it matters, and those do not round. The
-[tests](https://github.com/miro-helmke/sanguine/actions/workflows/ci.yml) redraw the gallery on Linux, macOS and Windows,
+[tests](https://github.com/miro-codes/sanguine/actions/workflows/ci.yml) redraw the gallery on Linux, macOS and Windows,
 on Intel, AMD, ARM and Apple processors, for every change. A single wrong pixel stops them.
 
 ## Use it in your own program
@@ -244,7 +244,7 @@ on Intel, AMD, ARM and Apple processors, for every change. A single wrong pixel 
 Sanguine is a library first, and the program is a thin layer on top. Add it to a Blood project:
 
 ```bash
-blood pkg add github:miro-helmke/sanguine@v0.2.0 --caps Scheduler
+blood pkg add github:miro-codes/sanguine@v0.2.0 --caps Scheduler
 ```
 
 From a sentence to a picture takes three calls:
@@ -305,7 +305,7 @@ stay exact.
 You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and Clang 16 or newer, on Linux with LLD.
 
 ```bash
-git clone https://github.com/miro-helmke/sanguine
+git clone https://github.com/miro-codes/sanguine
 cd sanguine
 blood build app.main --lto thin -o sanguine
 blood test --release
