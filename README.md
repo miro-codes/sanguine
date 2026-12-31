@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/miro-codes/sanguine.svg)](https://bloodpkg.org/pkg/miro-codes/sanguine/)
+
 <p align="center">
   <img src="assets/banner.webp" width="100%" alt="Sanguine. Pictures from words. Written from scratch in Blood.">
 </p>
